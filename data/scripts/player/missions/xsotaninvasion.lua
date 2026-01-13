@@ -13,6 +13,7 @@ include("structuredmission")
 include("player")
 include("randomext")
 include("faction")
+local Placer = include("placer")
 
 local SectorGenerator = include("SectorGenerator")
 local Xsotan = include("story/xsotan")
@@ -78,6 +79,11 @@ mission.data.custom.baseRelations = 3000    -- base relations reward to the prop
 mission.data.custom.killedXsotan = 0        -- number of xsotan killed (should be 0 or 1)
 mission.data.custom.playerKilled = false    -- whether player dealt final blow
 mission.data.custom.xsotanSpawned = false
+mission.data.custom.spawnScheduled = false
+mission.data.custom.spawnDelay = 0
+mission.data.custom.totalXsotan = 0
+mission.data.custom.playerKilledCount = 0
+mission.data.custom.damagedEntities = mission.data.custom.damagedEntities or {}
 
 -- Phase 1: mission lifecycle
 mission.phases[1] = {}
@@ -103,6 +109,11 @@ mission.phases[1].onBeginServer = function()
         dbg("Mission accepted. Base reward: %s credits, Relations: %s", mission.data.custom.baseReward or 20000, mission.data.custom.baseRelations or 3000)
 
         sync()
+        -- register sector destroyed callback so we get notified for any ship destroyed in this sector
+        if onServer() then
+            pcall(function() Sector():registerCallback("onDestroyed", "Mission_onEntityDestroyed") end)
+            mission.data.callbackRegistered = true
+        end
     end)
 end
 
@@ -118,10 +129,24 @@ mission.phases[1].updateServer = function(timeStep)
     if not MissionUT.playerInTargetSector(player, mission.data.location) then return end
 
     if not mission.data.custom.xsotanSpawned then
-        dbg("Player entered target sector: %s:%s", mission.data.location.x, mission.data.location.y)
-        safeCall(spawnSingleXsotan, mission.data.location)
-        mission.data.custom.xsotanSpawned = true
-        sync()
+        if not mission.data.custom.spawnScheduled then
+            -- schedule spawn in 5 seconds
+            mission.data.custom.spawnScheduled = true
+            mission.data.custom.spawnDelay = 5.0
+            mission.data.custom.spawnAmount = 5
+            mission.data.custom.spawnSize = 1.0
+            dbg("Player entered target sector: %s:%s - spawning in %.1f seconds", mission.data.location.x, mission.data.location.y, mission.data.custom.spawnDelay)
+            sync()
+        else
+            -- countdown
+            mission.data.custom.spawnDelay = mission.data.custom.spawnDelay - timeStep
+            if mission.data.custom.spawnDelay <= 0 then
+                safeCall(spawnXsotanGroup, mission.data.location, mission.data.custom.spawnAmount or 5, mission.data.custom.spawnSize or 1.0)
+                mission.data.custom.xsotanSpawned = true
+                mission.data.custom.spawnScheduled = false
+                sync()
+            end
+        end
     end
 end
 
@@ -135,21 +160,85 @@ mission.phases[1].playerCallbacks = {
                 if not valid(entity) then return end
 
                 if entity:getValue("is_xsotan_mission") then
-                    -- increment count
-                    mission.data.custom.killedXsotan = (mission.data.custom.killedXsotan or 0) + 1
+                    -- determine if player assisted this specific ship
+                    local idstr = index.string
+                    local player_assisted = false
+                    mission.data.custom.damagedEntities = mission.data.custom.damagedEntities or {}
+                    for _, v in pairs(mission.data.custom.damagedEntities) do
+                        if v == idstr then player_assisted = true break end
+                    end
 
-                    -- check if lastDamageInflictor belongs to player craft
-                    if lastDamageInflictor and Player() then
-                        local playerCraftIndex = Player().craftIndex
-                        if lastDamageInflictor == playerCraftIndex then
-                            mission.data.custom.playerKilled = true
+                    -- determine killer faction name
+                    local killer_name = "Unknown"
+                    if lastDamageInflictor then
+                        local killerEntity = Entity(lastDamageInflictor)
+                        if valid(killerEntity) and killerEntity.factionIndex then
+                            local ok, fname = pcall(function()
+                                local f = Faction(killerEntity.factionIndex)
+                                if f then
+                                    if f.translatedTitle and f.translatedTitle ~= "" then return f.translatedTitle end
+                                    if f.name and f.name ~= "" then return f.name end
+                                    return tostring(killerEntity.factionIndex)
+                                end
+                                return tostring(killerEntity.factionIndex)
+                            end)
+                            if ok and fname then killer_name = fname end
                         end
                     end
 
-                    dbg("Xsotan destroyed in sector %s:%s. playerKilled=%s", Sector():getCoordinates(), tostring(mission.data.custom.playerKilled))
+                    -- broadcast kill message
+                    pcall(function() Sector():broadcastChatMessage("", 3, string.format("Xsotan ship was killed by %s. Player assisted: %s", killer_name, tostring(player_assisted))) end)
 
-                    -- reward & finish mission
-                    safeCall(rewardAndFinish)
+                    -- increment counters
+                    mission.data.custom.killedXsotan = (mission.data.custom.killedXsotan or 0) + 1
+                    if lastDamageInflictor and Player() then
+                        local playerCraftIndex = Player().craftIndex
+                        if lastDamageInflictor == playerCraftIndex then
+                            mission.data.custom.playerKilledCount = (mission.data.custom.playerKilledCount or 0) + 1
+                        end
+                    end
+
+                    dbg("Xsotan destroyed in sector %s:%s. killed=%d/%d", Sector():getCoordinates(), tostring(mission.data.custom.killedXsotan), tostring(mission.data.custom.totalXsotan))
+
+                    -- if all killed, finish
+                    if mission.data.custom.killedXsotan >= (mission.data.custom.totalXsotan or 1) then
+                        safeCall(rewardAndFinish)
+                    end
+                end
+            end)
+        end
+    }
+    ,
+    {
+        name = "onEntityDamaged",
+        func = function(objectIndex, amount, inflictor, damageType)
+            safeCall(function()
+                -- inflictor is the entity that caused the damage (index)
+                if not inflictor then return end
+                local damaged = Entity(objectIndex)
+                if not valid(damaged) then return end
+
+                if not damaged:getValue("is_xsotan_mission") then return end
+
+                -- try to resolve the inflictor entity
+                local dealer = Entity(inflictor)
+                if not dealer then return end
+
+                local player = Player()
+                if not player then return end
+
+                -- mark playerDamaged if dealer is player's craft or belongs to player's faction
+                if dealer.index == player.craftIndex or dealer.factionIndex == player.index then
+                    mission.data.custom.playerDamaged = true
+                    -- track this damaged entity for assist checks
+                    mission.data.custom.damagedEntities = mission.data.custom.damagedEntities or {}
+                    local idstr = objectIndex.string
+                    local found = false
+                    for _, v in pairs(mission.data.custom.damagedEntities) do
+                        if v == idstr then found = true break end
+                    end
+                    if not found then table.insert(mission.data.custom.damagedEntities, idstr) end
+                    dbg("Player damaged Xsotan (assist) in sector %s:%s", Sector():getCoordinates())
                 end
             end)
         end
@@ -157,24 +246,99 @@ mission.phases[1].playerCallbacks = {
 }
 
 -- spawn a single xsotan in the given coords
-function spawnSingleXsotan(coords)
+-- spawn multiple xsotan ships at a single point (no collisions)
+function spawnXsotanGroup(coords, amount, size)
     local generator = SectorGenerator(coords.x, coords.y)
-    -- get a position in the target sector
-    local pos = generator:getPositionInSector(1500)
+    local placer = Placer
 
-    -- create a single Xsotan ship at that position
-    local ok, xsotan = xpcall(function() return Xsotan.createShip(pos, nil) end, function(e) handleError(e) end)
+    -- choose a distance from center
+    local dist = 1500
+    local centerPos = generator:getPositionInSector(dist)
 
-    if xsotan then
-        safeCall(function()
+    mission.data.custom.totalXsotan = amount or 1
+    mission.data.custom.killedXsotan = 0
+    mission.data.custom.playerKilledCount = 0
+    mission.data.custom.damagedEntities = {}
+
+    local spawned = {}
+    for i = 1, (amount or 1) do
+        local offset = vec3(0, 0, 0) -- spawn at same point; placer will resolve intersections
+        local pos = centerPos + offset
+
+        local ok, xsotan = xpcall(function() return Xsotan.createShip(pos, nil) end, function(e) handleError(e) end)
+        if xsotan then
             xsotan:setValue("is_xsotan_mission", true)
-            -- make hostile
-            ShipAI(xsotan.id):setAggressive()
-            dbg("Spawned Xsotan mission ship at %s", tostring(pos))
-        end)
-    else
-        dbg("Failed to spawn xsotan at target sector %s:%s", coords.x, coords.y)
+            table.insert(spawned, xsotan)
+        end
     end
+
+    -- resolve collisions and ensure ships separated
+    pcall(function() Placer.resolveIntersections() end)
+
+    -- make them aggressive towards player
+    local sector = Sector()
+    local players = {sector:getPlayers()}
+    local targetPlayer = players[1]
+    for _, s in pairs(spawned) do
+        if valid(s) then
+            ShipAI(s.id):setAggressive()
+            -- register player's faction as enemy to be sure
+            if targetPlayer and s.factionIndex then
+                pcall(function() ShipAI(s.id):registerEnemyFaction(targetPlayer.index) end)
+            end
+        end
+    end
+
+    dbg("Spawned %d Xsotan ships at %s", #spawned, tostring(centerPos))
+end
+
+-- legacy single spawn kept for compatibility
+function spawnSingleXsotan(coords)
+    spawnXsotanGroup(coords, 1, 1.0)
+end
+
+-- Sector-wide destroyed callback registered with Sector():registerCallback
+function Mission_onEntityDestroyed(index)
+    safeCall(function()
+        local entity = Entity(index)
+        if not valid(entity) then return end
+
+        -- only care about our mission xsotan ships
+        if not entity:getValue("is_xsotan_mission") then return end
+
+        -- count remaining mission xsotan in sector
+        local remaining = countXsotans()
+      
+        pcall(function() Sector():broadcastChatMessage("", 3, string.format("Target destroyed. %d xsotans left", remaining)) end)
+
+        if remaining <= 1 then
+            safeCall(checkNextWave)
+        end
+    end)
+end
+
+function countXsotans()
+    local xsotanEntities = {Sector():getEntitiesByScriptValue("is_xsotan_mission")}
+    local remaining = 0
+    for _, e in pairs(xsotanEntities) do
+        if valid(e) then remaining = remaining + 1 end
+    end
+    return remaining
+end
+
+function checkNextWave()
+    safeCall(function()
+        pcall(function() Sector():broadcastChatMessage("", 3, "Sector cleared from Xsotan") end)
+
+        -- unregister callback to avoid future notifications
+        if mission.data.callbackRegistered and onServer() then
+            pcall(function() Sector():unregisterCallback("onDestroyed", "Mission_onEntityDestroyed") end)
+            mission.data.callbackRegistered = false
+        end
+
+        -- finish mission (reward & accomplish)
+        safeCall(rewardAndFinish)
+    end)
 end
 
 -- reward the player and complete mission
@@ -185,9 +349,10 @@ function rewardAndFinish()
     local money = mission.data.custom.baseReward or 0
     local relations = mission.data.custom.baseRelations or 0
 
-    -- bonus if player did the final blow
-    if mission.data.custom.playerKilled then
-        money = money + 10000
+    -- bonus: 10k per ship the player delivered final blow to
+    local playerKills = mission.data.custom.playerKilledCount or 0
+    if playerKills > 0 then
+        money = money + (10000 * playerKills)
     end
 
     safeCall(function()
@@ -206,6 +371,12 @@ function rewardAndFinish()
 
         player:sendChatMessage("Mission Complete", 0, "You have defeated the Xsotan. Reward: %s credits", money)
 
+        -- unregister sector callback if we registered one
+        if mission.data.callbackRegistered and onServer() then
+            pcall(function() Sector():unregisterCallback("onDestroyed", "Mission_onEntityDestroyed") end)
+            mission.data.callbackRegistered = false
+        end
+
         accomplish()
     end)
 end
@@ -221,8 +392,8 @@ mission.makeBulletin = function(station)
     
 
     local bulletin = {
-        brief = "Xsotan Scout Detected"%_T,
-        title = "Investigate Nearby Sector"%_T,
+        brief = "111Xsotan Scout Detected"%_T,
+        title = "Defend the Sector"%_T,
         difficulty = _difficulty,
         reward = "¢${reward}"%_T,
         description = "A lone Xsotan ship was detected one jump away from this station. Jump to the sector and destroy it."%_T,        
