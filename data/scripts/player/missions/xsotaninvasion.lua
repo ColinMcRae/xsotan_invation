@@ -167,98 +167,7 @@ mission.phases[1].updateServer = function(timeStep)
     end
 end
 
--- player callback: detect destroyed entities
-mission.phases[1].playerCallbacks = {
-    {
-        name = "onEntityDestroyed",
-        func = function(index, rare, lastDamageInflictor)
-            safeCall(function()
-                local entity = Entity(index)
-                if not valid(entity) then return end
 
-                if entity:getValue("is_xsotan_mission") then
-                    -- determine if player assisted this specific ship
-                    local idstr = entity:getValue("xsotan_mission_id") or (index.string)
-                    local player_assisted = false
-                    mission.data.custom.damagedEntities = mission.data.custom.damagedEntities or {}
-                    for _, v in pairs(mission.data.custom.damagedEntities) do
-                        if v == idstr then player_assisted = true break end
-                    end
-
-                    -- determine killer faction info and whether killer was player
-                    local killer_name = "Unknown"
-                    local killerIsPlayer = false
-                    local killerFactionIndex = nil
-                    if lastDamageInflictor then
-                        local resolved = resolveKillerEntity(lastDamageInflictor)
-                        if resolved and valid(resolved) then
-                            killerFactionIndex = resolved.factionIndex
-                            if killerFactionIndex then
-                                local ok, fname = pcall(function()
-                                    local f = Faction(killerFactionIndex)
-                                    if f then
-                                        if f.translatedTitle and f.translatedTitle ~= "" then return f.translatedTitle end
-                                        if f.name and f.name ~= "" then return f.name end
-                                        return tostring(killerFactionIndex)
-                                    end
-                                    return tostring(killerFactionIndex)
-                                end)
-                                if ok and fname then killer_name = fname end
-                            end
-
-                            local player = Player()
-                            if player then
-                                if resolved.index == player.craftIndex then killerIsPlayer = true end
-                                if resolved.factionIndex == player.index then killerIsPlayer = true end
-                            end
-                        end
-                    end
-
-                    -- store last-kill info for sector callback to use (sector callback is reliable)
-                    mission.data.custom.lastKillInfo = mission.data.custom.lastKillInfo or {}
-                    mission.data.custom.lastKillInfo[idstr] = { killerName = killer_name, killerFactionIndex = killerFactionIndex, player_assisted = player_assisted, killerIsPlayer = killerIsPlayer }
-                end
-            end)
-        end
-    }
-    ,
-    {
-        name = "onEntityDamaged",
-        func = function(objectIndex, amount, inflictor, damageType)
-            safeCall(function()
-                -- inflictor is the entity that caused the damage (index)
-                if not inflictor then return end
-                local damaged = Entity(objectIndex)
-                if not valid(damaged) then return end
-
-                if not damaged:getValue("is_xsotan_mission") then return end
-
-                -- try to resolve the inflictor entity
-                local dealer = Entity(inflictor)
-                if not dealer then return end
-
-                local player = Player()
-                if not player then return end
-
-                -- mark playerDamaged if dealer is player's craft or belongs to player's faction
-                if dealer.index == player.craftIndex or dealer.factionIndex == player.index then
-                    mission.data.custom.playerDamaged = true
-                    -- track this damaged entity for assist checks
-                    mission.data.custom.damagedEntities = mission.data.custom.damagedEntities or {}
-                    local idstr = damaged:getValue("xsotan_mission_id") or (objectIndex.string)
-                    local found = false
-                    for _, v in pairs(mission.data.custom.damagedEntities) do
-                        if v == idstr then found = true break end
-                    end
-                    if not found then table.insert(mission.data.custom.damagedEntities, idstr) end
-                    dbg("Player damaged Xsotan (assist) in sector %s:%s", Sector():getCoordinates())
-                end
-            end)
-        end
-    }
-}
-
--- spawn a single xsotan in the given coords
 -- spawn multiple xsotan ships at a single point (no collisions)
 function spawnXsotanGroup(coords, amount, size)
     local generator = SectorGenerator(coords.x, coords.y)
@@ -325,51 +234,83 @@ function Mission_onEntityDestroyed(index)
 
     local idstr = entity:getValue("xsotan_mission_id") or (index.string)
 
-    dbg("Killer value: %s", idstr)
-
-    -- read last kill info (populated by player callbacks when available)
+       -- read last kill info (populated by player callbacks when available)
     local killInfo = mission.data.custom.lastKillInfo and mission.data.custom.lastKillInfo[idstr]
         local killer_name = "Unknown"
         local player_assisted = false
         local killerIsPlayer = false
+        local assistedByPlayer = false
+        dbg("killinfo for entity %s", tostring(killInfo))
         if killInfo then
             killer_name = killInfo.killerName or killer_name
-            player_assisted = killInfo.player_assisted or false
-            killerIsPlayer = killInfo.killerIsPlayer or false
+            player_assisted = killInfo.player_assisted
+            killerIsPlayer = killInfo.killerIsPlayer
         end
 
         -- fallback: if we still don't have a killer name, try to infer from damage contributors
         if killer_name == "Unknown" then
             pcall(function()
-                -- try contributor factions first
+                local player = Player()
+                local playerFactionIndex = player and player.index or nil
+
+                -- try contributor factions first (player/alliance factions)
                 local contribs = {entity:getDamageContributorPlayerFactions()}
                 for _, idx in pairs(contribs) do
+                    if playerFactionIndex and idx == playerFactionIndex then
+                        killerIsPlayer = true
+                        assistedByPlayer = false
+                    end
                     local f = Faction(idx)
                     if f then
-                        if f.translatedTitle and f.translatedTitle ~= "" then killer_name = f.translatedTitle; return end
-                        if f.name and f.name ~= "" then killer_name = f.name; return end
+                        if f.translatedTitle and f.translatedTitle ~= "" then killer_name = f.translatedTitle end
+                        if killer_name == "Unknown" and f.name and f.name ~= "" then killer_name = f.name end
                     end
+                    if killer_name ~= "Unknown" then break end
                 end
 
-                -- try generic damage contributors (may return faction indices)
-                local contribs2 = {entity:getDamageContributors()}
-                for _, idx in pairs(contribs2) do
-                    local f = Faction(idx)
-                    if f then
-                        if f.translatedTitle and f.translatedTitle ~= "" then killer_name = f.translatedTitle; return end
-                        if f.name and f.name ~= "" then killer_name = f.name; return end
+                -- try generic damage contributors if still unknown
+                if killer_name == "Unknown" then
+                    local contribs2 = {entity:getDamageContributors()}
+                    for _, idx in pairs(contribs2) do
+                        if playerFactionIndex and idx == playerFactionIndex then
+                            killerIsPlayer = false
+                            assistedByPlayer = true
+                        end
+                        local f = Faction(idx)
+                        if f then
+                            if f.translatedTitle and f.translatedTitle ~= "" then killer_name = f.translatedTitle end
+                            if killer_name == "Unknown" and f.name and f.name ~= "" then killer_name = f.name end
+                        end
+                        if killer_name ~= "Unknown" then break end
                     end
                 end
             end)
         end
 
         -- if player delivered final blow, add estimated ship price to bonus
+        local ok, price_raw = pcall(function() return getShipEstimatedValue(entity) end)
+        dbg("Ship value computed: %s", tostring(price_raw))
+
+        -- sanitize price: ensure numeric, integer and non-negative
+        local price = 0
+        if ok and price_raw then
+            price = tonumber(price_raw) or 0
+            price = math.floor(price)
+            if price < 0 then price = 0 end
+        end
+
         if killerIsPlayer then
-            local ok, price = pcall(function() return getShipEstimatedValue(entity) end)
-            price = (ok and price) and price or 0
-            mission.data.custom.bonus = (mission.data.custom.bonus or 0) + (price or 0)
+            local add = math.max(price, 5000)
+            mission.data.custom.bonus = (mission.data.custom.bonus or 0) + add
             mission.data.custom.playerKilledCount = (mission.data.custom.playerKilledCount or 0) + 1
-            dbg("Player final-blow on xsotan. Added %s credits to bonus (total bonus now %s)", price, mission.data.custom.bonus)
+            dbg("Player final-blow on xsotan. Added %s credits to bonus (total bonus now %s)", add, mission.data.custom.bonus)
+        end
+
+        -- assisted: add half the (sanitized) ship price
+        if assistedByPlayer and (not killerIsPlayer) then
+            local add = math.floor(price / 2)         
+            mission.data.custom.bonus = (mission.data.custom.bonus or 0) + add
+            dbg("Player assisted in killing xsotan. Added %s credits to bonus (total bonus now %s)", add, mission.data.custom.bonus)
         end
 
         -- increment mission killed counter (server-side authoritative)
@@ -444,14 +385,8 @@ function rewardAndFinish()
     local money = mission.data.custom.baseReward or 0
     local relations = mission.data.custom.baseRelations or 0
 
-    -- bonus: 10k per ship the player delivered final blow to
-    local playerKills = mission.data.custom.playerKilledCount or 0
-    if playerKills > 0 then
-        money = money + (10000 * playerKills)
-    end
-
     safeCall(function()
-        dbg("Mission about to end. Rewarding %s credits (playerKilled=%s).", money, tostring(mission.data.custom.playerKilled))
+        dbg("Mission about to end. Rewarding %s credits", money, mission.data.custom.killedXsotan, mission.data.custom.bonus)
 
         -- give credits
         player:receive("Xsotan Mission Reward", money)
@@ -494,23 +429,23 @@ mission.makeBulletin = function(station)
     
 
     local bulletin = {
-        brief = "!Xsotan 5"%_T,
+        brief = "!Xsotan v.14"%_T,
         title = "Defend the Sector"%_T,
-        difficulty = _difficulty,
-        reward = "¢${reward}"%_T,
+    difficulty = _difficulty,
+    -- use createMonetaryString to produce a properly formatted reward string
+    reward = createMonetaryString(reward),
         description = "A lone Xsotan ship was detected one jump away from this station. Jump to the sector and destroy it."%_T,        
         script = "data/scripts/player/missions/xsotaninvasion.lua",
-        --formatArguments = {x = target.x, y = target.y, reward = createMonetaryString(reward)},
-        
+        -- formatArguments may be used for localized formatting if needed
+        formatArguments = { reward = createMonetaryString(reward) },
+
         -- data that's important for our own mission
         arguments = {{
-            giver = station.index,
-            location = target,
-            --This is such a common mission. It's like free the slaves all over again!
-            reward = {credits = _reward, relations = _relations_reward, paymentMessage = "Earned %1% credits for eliminating enemies."}, 
+            giver = station.index,            
+            -- This is such a common mission. It's like free the slaves all over again!
+            reward = { credits = reward, relations = _relations_reward, paymentMessage = "Earned %1% credits for eliminating enemies." },
             punishment = { relations = _punishment },
-            --dangerLevel = _DangerLevel, --probably, will be used later
-            
+            -- dangerLevel = _DangerLevel, -- probably, will be used later
         }},
         onAccept = [[
             local self, player = ...
@@ -521,60 +456,17 @@ mission.makeBulletin = function(station)
     return bulletin
 end
 
--- Try to resolve the actual killer entity and faction from a lastDamageInflictor value.
-local function resolveKillerEntity(lastDamageInflictor)
-    if not lastDamageInflictor then return nil end
-    local ok, inf = pcall(function() return Entity(lastDamageInflictor) end)
-    if not ok or not valid(inf) then return nil end
 
-    -- If the inflictor itself is a ship with a faction, return it
-    if inf.factionIndex then return inf end
-
-    -- Try common fields that may point to the creator/owner (projectiles, drones, etc.)
-    local candidates = {}
-    pcall(function()
-        if inf.creatorIndex then table.insert(candidates, inf.creatorIndex) end
-    end)
-    pcall(function()
-        if inf.creator then table.insert(candidates, inf.creator) end
-    end)
-    pcall(function()
-        if inf.ownerIndex then table.insert(candidates, inf.ownerIndex) end
-    end)
-    pcall(function()
-        if inf.owner then table.insert(candidates, inf.owner) end
-    end)
-    pcall(function()
-        if inf.parentIndex then table.insert(candidates, inf.parentIndex) end
-    end)
-
-    for _, cid in pairs(candidates) do
-        local ok2, ent = pcall(function() return Entity(cid) end)
-        if ok2 and valid(ent) and ent.factionIndex then return ent end
-    end
-
-    -- fallback: return the inflictor if nothing else
-    return inf
-end
-
--- Compute an estimated money value for a ship entity by reading its move plan
-local function getShipEstimatedValue(entity)
+function getShipEstimatedValue(entity)
     if not valid(entity) then return 0 end
     local ok, plan = pcall(function() return entity:getMovePlan() end)
     if not ok or not plan then return 0 end
 
     local sum = 0
-    pcall(function() sum = sum + (plan:getMoneyValue() or 0) end)
-    local resourceValue = nil
-    pcall(function() resourceValue = {plan:getResourceValue()} end)
-    if resourceValue then
-        for i, v in pairs(resourceValue) do
-            local mat = Material(i - 1)
-            if mat then
-                sum = sum + (mat.costFactor or 0) * v * 10
-            end
-        end
-    end
-
+    pcall(function()
+        local moneyVal = math.abs(plan:getMoneyValue()) or 0       
+        sum = sum + (moneyVal * 0.05)
+    end) -- take 5% of ship money value
+  
     return math.floor(sum)
 end
