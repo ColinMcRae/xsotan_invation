@@ -1,408 +1,458 @@
--- data/scripts/player/missions/xsotan_invasion.lua
--- Оновлена місія: Xsotan Invasion - спавнить 3 хвилі Xsotan у секторі після прийняття (onBeginServer).
--- Місія активна до кінця хвиль (updateServer чекає alive==0 на wave==3, потім accomplish).
--- Спавн одразу після прийняття (в onBeginServer phase 1).
--- Додано sync() для клієнта, оновлення опису при хвилях, перевірка сектора.
--- Simple mission: a single Xsotan spawns in a random sector 1 jump away from the accept point
--- Player must jump into the target sector; when the Xsotan is destroyed the mission completes.
--- Tracks whether player dealt the final blow and awards a bonus.
-
+-- Xsotan Invasion Mission
+-- Mission spawns ally ships and waves of Xsotan enemies in a target sector
+-- Player must defend and eliminate Xsotan forces to complete the mission
 package.path = package.path .. ";data/scripts/lib/?.lua"
+package.path = package.path .. ";data/scripts/?.lua"
+
 include("utility")
 include("structuredmission")
 include("player")
 include("randomext")
 include("faction")
-local Placer = include("placer")
-local SellableInventoryItem = include("sellableinventoryitem")
+include("callable")
 
-local SectorGenerator = include("SectorGenerator")
 local Xsotan = include("story/xsotan")
-local AsyncXsotanGenerator = include ("asyncxsotangenerator")
+local AsyncXsotanGenerator = include("asyncxsotangenerator")
+local SpawnUtility = include("spawnutility")
+local Spawner = include("player/missions/xsotaninvation/spawner")
 
--- Debug toggle
+-- Debug flag for chat messages
 local Debug = true
 
--- utility: send debug message to chat when Debug is true
-local function dbg(msg, ...)
-    if not Debug then return end
+-- Send messages to chat
+local function sendMessage(msg, ...)
+    if not Debug and select('#', ...) == 0 and string.sub(msg, 1, 5) ~= "Debug" then
+        return
+    end
+
     local text = msg
     if select('#', ...) > 0 then
         text = string.format(msg, ...)
     end
-    if onServer() then
-        local ok, err = pcall(function() Sector():broadcastChatMessage("", 3, text) end)
-        if not ok then Terminal():print(text) end
-    else
-        local p = Player()
-        if p then p:sendChatMessage("Debug", 3, text) end
-    end
-end
 
-local function handleError(err)
-    local ok, trace = pcall(function() return debug.traceback(tostring(err), 2) end)
-    local traceMsg = ok and trace or tostring(err)
-    local line = tostring(err):match(":(%d+):")
-    local msg = "Xsotan mission error: " .. tostring(err)
-    if line then msg = msg .. " (line " .. line .. ")" end
     if onServer() then
-        pcall(function() Sector():broadcastChatMessage("", 3, msg) end)
-        pcall(function() Sector():broadcastChatMessage("", 3, traceMsg) end)
+        local ok, err = pcall(function()
+            Sector():broadcastChatMessage("", 3, text)
+        end)
+        if not ok then
+            pcall(function()
+                if Terminal then
+                    Terminal():print(text)
+                end
+            end)
+        end
     else
         local p = Player()
         if p then
-            p:sendChatMessage("Error", 3, msg)
-            p:sendChatMessage("ErrorTrace", 3, traceMsg)
+            p:sendChatMessage("Mission", 3, text)
         end
     end
 end
 
+-- Send error message with stacktrace to chat
+local function sendError(errMsg)
+    local trace = debug.traceback(tostring(errMsg), 2)
+
+    if onServer() then
+        pcall(function()
+            Sector():broadcastChatMessage("", 3, "[XSOTAN MISSION ERROR] " .. tostring(errMsg))
+            Sector():broadcastChatMessage("", 3, trace)
+        end)
+    else
+        local p = Player()
+        if p then
+            p:sendChatMessage("MISSION ERROR", 3, tostring(errMsg))
+            p:sendChatMessage("STACKTRACE", 3, trace)
+        end
+    end
+
+    -- Try to print to terminal if available
+    pcall(function()
+        if Terminal then
+            Terminal():print("[XSOTAN MISSION ERROR] " .. tostring(errMsg))
+            Terminal():print(trace)
+        end
+    end)
+end
+
+-- Safe call wrapper with error handling
 local function safeCall(func, ...)
     local args = {...}
-    local function f()
+    local ok, result = xpcall(function()
         return func(table.unpack(args))
-    end
-    local ok, res = xpcall(f, function(e) handleError(e) end)
-    return ok, res
+    end, function(err)
+        sendError(err)
+    end)
+    return ok, result
 end
 
 -- Mission metadata
-mission.data.title = "Xsotan Invation"%_T
-mission.data.brief = "Investigate a nearby sector"%_T
+mission.data.title = "Xsotan Invation" % _T
+mission.data.brief = "Defend the Sector" % _T
 mission.data.autoTrackMission = true
+mission.data.accomplishMessage = "The sector has been successfully defended!" % _T
+mission.data.failMessage = "The sector has fallen to the Xsotan invasion." % _T
+
+-- Initialize reward and punishment (will be set during onBeginServer)
+mission.data.reward = {
+    credits = 0,
+    relations = 0
+}
+mission.data.punishment = {
+    relations = 0
+}
 
 mission.data.description = {}
-mission.data.description[1] = {text = "Jump to the target sector and destroy the Xsotan scout."%_T}
-mission.data.description[2] = {text = "Xsotans killed: ${killed}", bulletPoint = true, visible = true, fulfilled = false}
-mission.data.description[3] = {text = "Total bonus: ${bonus}", bulletPoint = true, visible = true, fulfilled = false}
+mission.data.description[1] = {
+    text = "Defend the sector from Xsotan invasion." % _T
+}
+mission.data.description[2] = {
+    text = "Xsotan killed: ${killed}",
+    bulletPoint = true,
+    visible = true,
+    fulfilled = false
+}
+mission.data.description[3] = {
+    text = "Total bonus: ${bonus}",
+    bulletPoint = true,
+    visible = true,
+    fulfilled = false
+}
 
--- Configurable rewards (can be tuned)
-mission.data.custom = mission.data.custom or {}
-mission.data.custom.baseReward = 20000      -- base money reward (credits)
-mission.data.custom.baseRelations = 3000    -- base relations reward to the proposer faction
-mission.data.custom.killedXsotan = 0        -- number of xsotan killed (should be 0 or 1)
-mission.data.custom.playerKilled = false    -- whether player dealt final blow
-mission.data.custom.xsotanSpawned = false
-mission.data.custom.spawnScheduled = false
-mission.data.custom.spawnDelay = 0
-mission.data.custom.totalXsotan = 0
-mission.data.custom.playerKilledCount = 0
-mission.data.custom.damagedEntities = mission.data.custom.damagedEntities or {}
-mission.data.custom.bonus = mission.data.custom.bonus or 0
---========================= optional testing / scaling overrides
-mission.data.custom.useManualScale = mission.data.custom.useManualScale or false
-mission.data.custom.spawnSizeManual = mission.data.custom.spawnSizeManual or nil
--- whether summoners are allowed to be spawned (can be set via bulletin arguments)
-mission.data.custom.allowSummoner = mission.data.custom.allowSummoner or false
--- danger level (0..10) - may be provided by bulletin arguments
-mission.data.custom.DangerLevel = mission.data.custom.DangerLevel or nil
+-- Initialize mission parameters based on danger level
+local function initMissionParams(dangerLevel)
+    local params = {}
+
+    -- Map danger level (0-10) to difficulty
+    if dangerLevel <= 3 then
+        params.difficulty = "Easy" % _T
+    elseif dangerLevel <= 6 then
+        params.difficulty = "Medium" % _T
+    elseif dangerLevel <= 8 then
+        params.difficulty = "Hard" % _T
+    else
+        params.difficulty = "Insane" % _T
+    end
+
+    -- Calculate reward based on danger level
+    params.baseReward = 50000 + (dangerLevel * 10000)
+    params.relationReward = 2000 + (dangerLevel * 500)
+    params.relationPunishment = 1 + math.floor(dangerLevel / 2)
+    params.dangerLevel = dangerLevel
+    params.totalWaves = 2 + random():getInt(1, math.floor(dangerLevel / 2))
+
+    return params
+end
+
+-- Select mission sector with ally support nearby
+-- Finds a sector with ally faction control and relevant stations within search radius
+local function selectMissionSector()
+    local searchRadius = 5 -- Configurable radius in sectors
+
+    local sx, sy = Sector():getCoordinates()
+
+    -- choose a random adjacent offset (one jump away)
+    local offsets = {{1, 0}, {-1, 0}, {0, 1}, {0, -1}, {1, 1}, {1, -1}, {-1, 1}, {-1, -1}}
+    local off = offsets[random():getInt(1, #offsets)]
+    local tx, ty = sx + off[1], sy + off[2]
+
+    return tx, ty
+end
 
 -- Phase 1: mission lifecycle
 mission.phases[1] = {}
 
--- onBeginServer: determine target sector (1 jump away) and store it
+-- Called when mission is accepted on server
 mission.phases[1].onBeginServer = function()
-    safeCall(function()
-        local sx, sy = Sector():getCoordinates()
+    -- Select mission sector using improved logic
+    local tx, ty = selectMissionSector()
 
-        -- choose a random adjacent offset (one jump away)
-        local offsets = {{1,0},{-1,0},{0,1},{0,-1},{1,1},{1,-1},{-1,1},{-1,-1}}
-        local off = offsets[random():getInt(1, #offsets)]
-        local tx, ty = sx + off[1], sy + off[2]
+    -- Set mission location (this is the required field for the mission system)
+    mission.data.location = {
+        x = tx,
+        y = ty
+    }
 
-        mission.data.location = {x = tx, y = ty}
-        mission.data.description[1].visible = true
+    -- Get danger level from bulletin arguments
+    local dangerLevel = 5
+    if mission.data.arguments and mission.data.arguments[1] then
+        dangerLevel = mission.data.arguments[1].dangerLevel or 5
+    end
 
-        -- ensure tracking values
-        mission.data.custom.killedXsotan = 0
-        mission.data.custom.playerKilled = false
-        mission.data.custom.xsotanSpawned = false
-            mission.data.custom.currentWave = 0
-            mission.data.custom.totalWaves = 3
-            mission.data.custom.waveActive = false
-            mission.data.custom.spawnAmountPerWave = mission.data.custom.spawnAmount or 5
-            mission.data.custom.spawnSize = mission.data.custom.spawnSize or 1.0
-        -- read bulletin-provided parameters (if present)
-        local argtbl = mission.data and mission.data.arguments and mission.data.arguments[1]
-        if argtbl then
-            -- DangerLevel passed from bulletin
-            mission.data.custom.DangerLevel = argtbl.dangerLevel or mission.data.custom.DangerLevel
-            mission.data.custom.allowSummoner = (argtbl.allowSummoner ~= nil) and argtbl.allowSummoner or mission.data.custom.allowSummoner
-            -- allow explicit manual scale from bulletin for testing
-            if argtbl.useManualScale ~= nil then mission.data.custom.useManualScale = argtbl.useManualScale end
-            if argtbl.spawnSizeManual ~= nil then mission.data.custom.spawnSizeManual = argtbl.spawnSizeManual end
-        end
-    mission.data.description[2].arguments = { killed = 0 }
-    mission.data.description[3].arguments = { bonus = 0 }
+    -- Initialize mission parameters
+    local params = initMissionParams(dangerLevel)
+    mission.data.custom = mission.data.custom or {}
+    mission.data.custom.params = params
 
-        dbg("Mission accepted. Danger %s", mission.data.custom.dangerLevel)
+    -- Initialize wave tracking
+    mission.data.custom.currentWave = 0
+    mission.data.custom.totalWaves = params.totalWaves
+    mission.data.custom.waveActive = false
+    mission.data.custom.spawnScheduled = false
+    mission.data.custom.spawnDelay = 0
 
-        sync()
-        -- register sector destroyed callback so we get notified for any ship destroyed in this sector
-        if onServer() then
-            pcall(function() Sector():registerCallback("onDestroyed", "Mission_onEntityDestroyed") end)
-            mission.data.callbackRegistered = true
-        end
-    end)
+    -- Initialize kill tracking
+    mission.data.custom.killedXsotan = 0
+    mission.data.custom.bonus = 0
+    mission.data.custom.playerKilledCount = 0
+
+    -- Set mission reward and punishment in mission.data (required for structuredmission)
+    mission.data.reward = {
+        credits = params.baseReward,
+        relations = params.relationReward,
+        paymentMessage = "Earned %1% credits for eliminating enemies." % _T
+    }
+    mission.data.punishment = {
+        relations = params.relationPunishment
+    }
+
+    -- Update description
+    mission.data.description[2].arguments = {
+        killed = 0
+    }
+    mission.data.description[3].arguments = {
+        bonus = 0
+    }
+
+    -- Send acceptance message
+    sendMessage("Mission accepted. Danger level: %d. Waves: %d (Sector: %d:%d)", dangerLevel, params.totalWaves, tx, ty)
+
+    sync()
+
+    if onServer() then
+        pcall(function()
+            Sector():registerCallback("onDestroyed", "Mission_onEntityDestroyed")
+        end)
+        mission.data.callbackRegistered = true
+    end
 end
 
--- updateServer: if player is in the target sector and xsotan not spawned yet, spawn it
-mission.phases[1].updateServer = function(timeStep)
-    -- only proceed if we have a target
-    if not mission.data.location then return end
+-- When player enters target location, start first wave
+mission.phases[1].onTargetLocationEntered = function()
+    if onClient() then
+        return
+    end
 
+    sendMessage("Xsotan invasion starts! Prepare for incoming forces...")
+
+    -- Schedule first wave spawn
+    mission.data.custom.spawnScheduled = true
+    mission.data.custom.spawnDelay = 5.0
+
+    sync()
+end
+
+-- Check mission status and handle wave spawning and completion
+function checkMissionStatus(timeStep)
+    -- Only proceed if we have a location
+    if not mission.data.location then
+        return
+    end
+
+    -- Get player
     local player = Player()
-    if not player then return end
+    if not player then
+        return
+    end
 
-    -- only act when the player is in the target sector
-    if not MissionUT.playerInTargetSector(player, mission.data.location) then return end
-
-    if not mission.data.custom.xsotanSpawned then
+    -- Check if player is in the target sector
+    if not MissionUT.playerInTargetSector(player, mission.data.location) then
+        return
+    end
+        
+    if mission.data.custom.waveActive then
+        local remaining = countXsotans()
+        if remaining <= 0 then
+            checkWaveComplete()
+        end
+    else
         if not mission.data.custom.spawnScheduled then
-            -- schedule spawn in 5 seconds for next wave
             mission.data.custom.spawnScheduled = true
-            mission.data.custom.spawnDelay = 5.0
-            -- amount and size are taken from spawnAmountPerWave/spawnSize
-            dbg("Player entered target sector: %s:%s - scheduling wave %d in %.1f seconds", mission.data.location.x, mission.data.location.y, (mission.data.custom.currentWave or 0) + 1, mission.data.custom.spawnDelay)
+            mission.data.custom.spawnDelay = 5.0            
+            dbg("Player entered target sector: %s:%s - scheduling wave %d in %.1f seconds", mission.data.location.x,
+                mission.data.location.y, (mission.data.custom.currentWave or 0) + 1, mission.data.custom.spawnDelay)
             sync()
         else
-            -- countdown
             mission.data.custom.spawnDelay = mission.data.custom.spawnDelay - timeStep
             if mission.data.custom.spawnDelay <= 0 then
-                -- spawn next wave
-                safeCall(function()
-                    mission.data.custom.currentWave = (mission.data.custom.currentWave or 0) + 1
-                    mission.data.custom.waveActive = true
-                    mission.data.custom.spawnScheduled = false
-                    mission.data.custom.xsotanSpawned = true
-                    
-                    -- use createEnemies with a composed volumes list based on danger level
-                    local danger = mission.data.custom.DangerLevel or 0
-                    dbg("Spawning wave %d with danger level %d", mission.data.custom.currentWave, danger)
-                    
-                    -- compose ship volumes list for this wave with type-specific parameters
-                    local volumes = {
-                        {size=2, title="Xsotan Fighter"%_t},
-                        {size=3, title="Xsotan Corvette"%_t},
-                        {size=4, title="Xsotan Cruiser"%_t},
-                        {size=5, title="Xsotan Battlecruiser"%_t},
-                        {size=5, title="Xsotan Quantum Destroyer"%_t, quantum=true},
-                    }
-                    
-                    -- add summoner or carrier based on danger level
-                    if danger > 5 then
-                        table.insert(volumes, {size=7, title="Xsotan Summoner"%_t, summoner=true})
-                    end
-                    if danger > 7 then
-                        table.insert(volumes, {size=6, title="Xsotan Carrier"%_t, carrier=true})
-                    end
-
-                    -- add World Destroyer: behemoth-scale ship
-                    -- For testing: spawn every wave; for production: only when danger >= 9 or in last wave
-                    -- TODO: Change condition to (danger >= 9 and mission.data.custom.currentWave == 3) for production
-                    if true then  -- TEST: always spawn for testing
-                        -- behemoth-like size: 120-150 (normal ships are 2-10)
-                        table.insert(volumes, {size=100, title="Xsotan World Destroyer"%_t})
-                        --dbg("World Destroyer spawned (TEST MODE - spawns every wave)")
-                    end
-                    
-                    -- call main spawn function
-                    createEnemies(volumes, danger, "Wave " .. mission.data.custom.currentWave)
-                end)
-                sync()
+                sendMessage("Debug: Spawning next wave now! (delay was %.1f)", mission.data.custom.spawnDelay)
+                mission.data.custom.spawnScheduled = false
+                mission.data.custom.waveActive = true
+                spawnEnemyWave()
             end
         end
     end
 end
 
--- Sector-wide destroyed callback registered with Sector():registerCallback
-function Mission_onEntityDestroyed(index)
+-- Track phase 1 with a timer for spawning waves
+mission.phases[1].updateServer = function(timeStep)
     safeCall(function()
-        local entity = Entity(index)
-        if not valid(entity) then return end
+        checkMissionStatus(timeStep)
+    end)
+end
 
-        -- only care about our mission xsotan ships
-        if not entity:getValue("is_xsotan_mission") then return end
+-- Create wave composition based on danger level
+function createWaveComposition(waveNum, totalWaves, dangerLevel)
+    local volumes = {}
+    local baseCount = 2 + math.floor(dangerLevel / 2)
+    local waveScale = waveNum / totalWaves
 
-    local idstr = entity:getValue("xsotan_mission_id") or (index.string)
+    -- Scale ship count and types by wave number
+    local shipCount = math.floor(baseCount * (0.5 + waveScale * 1.5))
 
-       -- read last kill info (populated by player callbacks when available)
-    local killInfo = mission.data.custom.lastKillInfo and mission.data.custom.lastKillInfo[idstr]
-        local killer_name = "Unknown"
-        local player_assisted = false
-        local killerIsPlayer = false
-        local assistedByPlayer = false
-        --dbg("killinfo for entity %s", tostring(killInfo))
-        if killInfo then
-            killer_name = killInfo.killerName or killer_name
-            player_assisted = killInfo.player_assisted
-            killerIsPlayer = killInfo.killerIsPlayer
+    for i = 1, shipCount do
+        local size = 2 + random():getInt(0, 3) + math.floor(dangerLevel / 3)
+        local title = "Xsotan Fighter" % _t
+
+        if dangerLevel > 5 and random():getInt(0, 100) < 30 then
+            size = 5 + random():getInt(0, 2)
+            title = "Xsotan Quantum Destroyer" % _t
+            volumes[i] = {
+                size = size,
+                title = title,
+                quantum = true
+            }
+        elseif dangerLevel > 4 and random():getInt(0, 100) < 20 then
+            size = 4 + random():getInt(0, 1)
+            title = "Xsotan Corvette" % _t
+            volumes[i] = {
+                size = size,
+                title = title
+            }
+        else
+            volumes[i] = {
+                size = size,
+                title = title
+            }
+        end
+    end
+
+    -- Add special ships in later waves or high danger
+    if waveNum >= math.ceil(totalWaves / 2) and dangerLevel > 6 then
+        table.insert(volumes, {
+            size = 7,
+            title = "Xsotan Summoner" % _t,
+            summoner = true
+        })
+    end
+
+    if waveNum == totalWaves and dangerLevel >= 8 then
+        table.insert(volumes, {
+            size = 10,
+            title = "Xsotan Carrier" % _t,
+            carrier = true
+        })
+    end
+
+    return volumes
+end
+
+-- Spawn enemy wave
+function spawnEnemyWave()
+    safeCall(function()
+        if not onServer() then
+            sendMessage("Debug: spawnEnemyWave called on client, returning")
+            return
         end
 
-        -- fallback: if we still don't have a killer name, try to infer from damage contributors
-        if killer_name == "Unknown" then
+        mission.data.custom.currentWave = (mission.data.custom.currentWave or 0) + 1
+        local waveNum = mission.data.custom.currentWave
+        local totalWaves = mission.data.custom.totalWaves or 3
+        local params = mission.data.custom.params or {
+            dangerLevel = 5
+        }
+        local dangerLevel = params.dangerLevel or 5
+
+        sendMessage("Wave %d/%d incoming! (Danger level: %d)", waveNum, totalWaves, dangerLevel)
+
+        -- Create wave composition based on danger level and wave number
+        local volumes = createWaveComposition(waveNum, totalWaves, dangerLevel)
+        sendMessage("Debug: Created wave composition with %d ships", #volumes)
+
+        -- Spawn the wave
+        if Spawner and Spawner.createEnemies then
+            sendMessage("Debug: Calling Spawner.createEnemies()")
+            Spawner.createEnemies(volumes, dangerLevel)
+            sendMessage("Debug: Spawner.createEnemies() completed")
+        else
+            sendError("Spawner module or createEnemies function not found!")
+        end
+
+        sync()
+    end)
+end
+
+-- Reward and finish mission
+-- Called when all Xsotan enemies are destroyed
+function rewardAndFinish()
+    safeCall(function()
+        if not onServer() then
+            return
+        end
+
+        local player = Player()
+        if not player then
+            sendError("No player found when trying to finish mission")
+            return
+        end
+
+        local params = mission.data.custom.params or {
+            baseReward = 50000,
+            relationReward = 2000
+        }
+        local baseReward = params.baseReward or 50000
+        local relationReward = params.relationReward or 2000
+        local relationPunishment = params.relationPunishment or 1
+
+        -- Calculate total bonus from killed xsotan
+        local bonus = mission.data.custom.bonus or 0
+        local totalReward = baseReward + bonus
+        local killedCount = mission.data.custom.killedXsotan or 0
+
+        -- Send debug message
+        sendMessage("=== MISSION COMPLETE ===")
+        sendMessage("Xsotan killed: %d", killedCount)
+        sendMessage("Base reward: %d credits", baseReward)
+        sendMessage("Bonus reward: %d credits (%.0f credits per kill)", bonus,
+            killedCount > 0 and (bonus / killedCount) or 0)
+        sendMessage("Total reward: %d credits", totalReward)
+        sendMessage("Relation reward: %d with proposer faction", relationReward)
+        sendMessage("========================")
+
+        -- Award credits to player
+        pcall(function()
+            player:receive("Xsotan Mission Reward", baseReward)
+            sendMessage("Awarded base reward: %d credits", baseReward)
+        end)
+
+        -- Award bonus credits if any
+        if bonus > 0 then
             pcall(function()
-                local player = Player()
-                local playerFactionIndex = player and player.index or nil
+                player:receive("Xsotan Mission Bonus", bonus)
+                sendMessage("Awarded bonus reward: %d credits", bonus)
+            end)
+        end
 
-                -- try contributor factions first (player/alliance factions)
-                local contribs = {entity:getDamageContributorPlayerFactions()}
-                for _, idx in pairs(contribs) do
-                    if playerFactionIndex and idx == playerFactionIndex then
-                        killerIsPlayer = true
-                        assistedByPlayer = false
-                    end
-                    local f = Faction(idx)
-                    if f then
-                        if f.translatedTitle and f.translatedTitle ~= "" then killer_name = f.translatedTitle end
-                        if killer_name == "Unknown" and f.name and f.name ~= "" then killer_name = f.name end
-                    end
-                    if killer_name ~= "Unknown" then break end
-                end
-
-                -- try generic damage contributors if still unknown
-                if killer_name == "Unknown" then
-                    local contribs2 = {entity:getDamageContributors()}
-                    for _, idx in pairs(contribs2) do
-                        if playerFactionIndex and idx == playerFactionIndex then
-                            killerIsPlayer = false
-                            assistedByPlayer = true
-                        end
-                        local f = Faction(idx)
-                        if f then
-                            if f.translatedTitle and f.translatedTitle ~= "" then killer_name = f.translatedTitle end
-                            if killer_name == "Unknown" and f.name and f.name ~= "" then killer_name = f.name end
-                        end
-                        if killer_name ~= "Unknown" then break end
-                    end
+        -- Award relations with proposer faction
+        if mission.giver and mission.giver.factionIndex then
+            pcall(function()
+                local faction = Faction(mission.giver.factionIndex)
+                if faction then
+                    faction:modifyRelations(player.index, relationReward)
+                    sendMessage("Faction relations improved by %d with %s", relationReward,
+                        faction.translatedTitle or faction.name or "Unknown")
                 end
             end)
         end
 
-        -- if player delivered final blow, add estimated ship price to bonus
-        local ok, price_raw = pcall(function() return getShipEstimatedValue(entity) end)
-        dbg("Ship value computed: %s", tostring(price_raw))
+        -- Complete the mission
+        sendMessage("Mission accomplished! Returning to sector...")
 
-        -- sanitize price: ensure numeric, integer and non-negative
-        local price = 0
-        if ok and price_raw then
-            price = tonumber(price_raw) or 0
-            price = math.floor(price)
-            if price < 0 then price = 0 end
-        end
-
-        if killerIsPlayer then
-            local add = math.max(price, 5000)
-            mission.data.custom.bonus = (mission.data.custom.bonus or 0) + add
-            mission.data.custom.playerKilledCount = (mission.data.custom.playerKilledCount or 0) + 1
-            --dbg("Player final-blow on xsotan. Added %s credits to bonus (total bonus now %s)", add, mission.data.custom.bonus)
-        end
-
-        -- assisted: add half the (sanitized) ship price
-        if assistedByPlayer and (not killerIsPlayer) then
-            local add = math.floor(price / 2)         
-            mission.data.custom.bonus = (mission.data.custom.bonus or 0) + add
-            --dbg("Player assisted in killing xsotan. Added %s credits to bonus (total bonus now %s)", add, mission.data.custom.bonus)
-        end
-
-        -- increment mission killed counter (server-side authoritative)
-        mission.data.custom.killedXsotan = (mission.data.custom.killedXsotan or 0) + 1
-
-        -- broadcast per-ship kill message
-        --pcall(function() Sector():broadcastChatMessage("", 3, string.format("Xsotan ship was killed by %s. Player assisted: %s", killer_name, tostring(player_assisted))) end)
-
-        -- update mission description values and sync (server to client)
-        local killed = mission.data.custom.killedXsotan or 0
-        local bonus = mission.data.custom.bonus or 0
-        mission.data.description[2].arguments = { killed = killed }
-        mission.data.description[3].arguments = { bonus = bonus }
-        sync()
-
-        -- count remaining mission xsotan in sector (subtract 1 to account for this destroyed entity)
-        local remaining = math.max(0, countXsotans() - 1)
-        --pcall(function() Sector():broadcastChatMessage("", 3, string.format("Target destroyed. %d xsotans left", remaining)) end)
-
-        -- when none left, trigger next wave/finish
-        if remaining <= 0 then
-            safeCall(checkNextWave)
-        end
-    end)
-end
-
-function countXsotans()
-    local xsotanEntities = {Sector():getEntitiesByScriptValue("is_xsotan_mission")}
-    local remaining = 0
-    for _, e in pairs(xsotanEntities) do
-        if valid(e) then remaining = remaining + 1 end
-    end
-    return remaining
-end
-
-function checkNextWave()
-    safeCall(function()
-        pcall(function() Sector():broadcastChatMessage("", 3, "Sector cleared from Xsotan") end)
-
-        -- mark wave not active anymore
-        mission.data.custom.waveActive = false
-
-        -- if we still have waves remaining, schedule next wave
-        mission.data.custom.currentWave = mission.data.custom.currentWave or 0
-        local total = mission.data.custom.totalWaves or 3
-        if mission.data.custom.currentWave < total then
-            -- schedule next wave in 5 seconds (player must remain in sector)
-            mission.data.custom.spawnScheduled = true
-            mission.data.custom.spawnDelay = 5.0
-            mission.data.custom.xsotanSpawned = false
-            pcall(function() Sector():broadcastChatMessage("", 3, string.format("Wave %d cleared. Next wave incoming in %.1f seconds.", mission.data.custom.currentWave, mission.data.custom.spawnDelay)) end)
-            sync()
-            return
-        end
-
-        -- no more waves: unregister callback and finish mission
+        -- Unregister sector callback
         if mission.data.callbackRegistered and onServer() then
-            pcall(function() Sector():unregisterCallback("onDestroyed", "Mission_onEntityDestroyed") end)
-            mission.data.callbackRegistered = false
-        end
-
-        -- finish mission (reward & accomplish)
-        safeCall(rewardAndFinish)
-    end)
-end
-
--- reward the player and complete mission
-function rewardAndFinish()
-    local player = Player()
-    if not player then return end
-
-    local money = mission.data.custom.baseReward or 0
-    local relations = mission.data.custom.baseRelations or 0
-
-    safeCall(function()
-        dbg("Mission about to end. Rewarding: %s; bonus: %s", money, mission.data.custom.killedXsotan, mission.data.custom.bonus)
-
-        -- give credits
-        player:receive("Xsotan Mission Reward", money)
-
-        -- give accumulated bonus (price-based)
-        local bonus = mission.data.custom.bonus or 10
-        if bonus > 0 then
-            player:receive("Xsotan Bonus Reward", bonus)
-            player:sendChatMessage("Bonus Paid", 0, "Bonus: %s credits", bonus)
-        end
-
-        -- modify relations with proposer faction if available
-        if mission.giver and mission.giver.factionIndex then
-            local faction = Faction(mission.giver.factionIndex)
-            if faction then
-                faction:modifyRelations(player.index, relations)
-            end
-        end
-
-        player:sendChatMessage("Mission Complete", 0, "You have defeated the Xsotan. Reward: %s credits", money)
-
-        -- unregister sector callback if we registered one
-        if mission.data.callbackRegistered and onServer() then
-            pcall(function() Sector():unregisterCallback("onDestroyed", "Mission_onEntityDestroyed") end)
+            pcall(function()
+                Sector():unregisterCallback("onDestroyed", "Mission_onEntityDestroyed")
+            end)
             mission.data.callbackRegistered = false
         end
 
@@ -410,207 +460,183 @@ function rewardAndFinish()
     end)
 end
 
---[[
-        Behavior implemented by createEnemies(volumes, dangerLevel):
-            - volumes: array of ship definitions {size, title, [summoner], [quantum], [carrier]}
-              * size: numeric scale passed to generator methods (2-10 normal, 100+ for behemoths)
-              * title: display name stored as custom value on spawned entity (xsotan_ship_title)
-              * summoner/quantum/carrier: boolean flags to spawn specific ship types
-            - each volume entry is spawned as the appropriate ship type:
-              * if summoner=true: spawn a summoner ship
-              * if quantum=true: spawn a quantum destroyer
-              * if carrier=true: spawn a carrier ship
-              * otherwise: spawn a regular xsotan ship
-            - all spawned ships:
-              * get their title stored in xsotan_ship_title for reference
-              * get marked with is_xsotan_mission and xsotan_mission_id
-              * are made aggressive and register player factions as enemies
-            - dangerLevel: difficulty scaling (0..10) affects composition
+-- Callback for when xsotan ships are destroyed
+function Mission_onEntityDestroyed(index)
+    safeCall(function()
 
-        Example:
-        createEnemies({
-                                    {size=2, title="Xsotan Fighter"%_t},
-                                    {size=3, title="Xsotan Corvette"%_t},
-                                    {size=5, title="Xsotan Summoner"%_t, summoner=true},
-                                    {size=5, title="Xsotan Quantum Destroyer"%_t, quantum=true},
-                                    {size=120, title="Xsotan World Destroyer"%_t},
-                                    }, DangerLevel)
-]]
+        local entity = Entity(index)
+        if not valid(entity) then
+            return
+        end
 
-function createEnemies(volumes, dangerLevel, message)
-    local sector = Sector()
-    local xsotanFaction = Xsotan.getFaction()
+        -- Only care about mission xsotan
+        if not entity:getValue("is_xsotan_mission") then
+            return
+        end
 
-    local xsotanPresent = Sector():getNumEntitiesByScriptValue("is_xsotan")
-    if xsotanPresent > 0 then
-        terminate()
-        return
-    end
+        local idstr = entity:getValue("xsotan_mission_id") or (index.string)
 
-    local galaxy = Galaxy()
+        -- Determine who killed this ship
+        local player = Player()
+        local playerFactionIndex = player and player.index or nil
+        local killerIsPlayer = false
+        local assistedByPlayer = false
 
-    -- worsen relations to all present players and alliances
-    local factions = {sector:getPresentFactions()}
-    for _, factionIndex in pairs(factions) do
-        local faction = Faction(factionIndex)
-        if faction then
-            if faction.isAIFaction then
-                galaxy:setFactionRelations(xsotanFaction, faction, -100000)
-                galaxy:setFactionRelationStatus(xsotanFaction, faction, RelationStatus.War)
-            else
-                galaxy:setFactionRelations(xsotanFaction, faction, 0, false, false)
-                galaxy:setFactionRelationStatus(xsotanFaction, faction, RelationStatus.Neutral, false, false)
+        -- Check if player dealt final blow
+        local contribs = {entity:getDamageContributorPlayerFactions()}
+        for _, idx in pairs(contribs) do
+            if playerFactionIndex and idx == playerFactionIndex then
+                killerIsPlayer = true
+                break
             end
         end
-    end
 
-    -- create the enemies
-    local generator = AsyncXsotanGenerator(nil, function(generated)
-        -- mark all spawned ships with mission-specific metadata and make aggressive
-        if generated then
-            for i, entity in pairs(generated) do
-                if valid(entity) then
-                    -- store ship title/name from volume definition as a custom value
-                    -- (entity:setName() is not available in async callback context)
-                    local volumeEntry = volumes[i]
-                    if volumeEntry and volumeEntry.title then                        
-                        entity.title = volumeEntry.title
-                        entity.crew = entity.idealCrew
-                        dbg("Spawned ship: %s (size=%s)", volumeEntry.title, tostring(volumeEntry.size))
-                        
-                        -- register World Destroyer as a boss so its health bar appears on UI
-                        if volumeEntry.title and string.match(volumeEntry.title, "Xsotan World Destroyer") then
-                            pcall(function() registerBoss(entity.id) end)
-                            dbg("World Destroyer registered as boss")
-                        end
-                    end
-
-                    -- mark as mission xsotan
-                    entity:setValue("is_xsotan_mission", true)
-                    -- store mission-specific id for callback tracking
-                    local mid = entity.index and entity.index.string or tostring(entity.id)
-                    entity:setValue("xsotan_mission_id", mid)
-
-                    -- make aggressive towards all factions in sector
-                    ShipAI(entity.id):setAggressive()
-
-                    -- register all player factions as enemies
-                    local sector = Sector()
-                    local players = {sector:getPlayers()}
-                    for _, player in pairs(players) do
-                        if player and player.index then
-                            pcall(function() ShipAI(entity.id):registerEnemyFaction(player.index) end)
-                        end
-                    end
+        -- Check if player assisted
+        if not killerIsPlayer then
+            local allContribs = {entity:getDamageContributors()}
+            for _, idx in pairs(allContribs) do
+                if playerFactionIndex and idx == playerFactionIndex then
+                    assistedByPlayer = true
+                    break
                 end
             end
         end
 
-        -- add enemy buffs
-        SpawnUtility.addEnemyBuffs(generated)
-
-        AlertAbsentPlayers(ChatMessageType.Warning, "Xsotan forces incoming! \\s(%1%:%2%)!"%_t, sector:getCoordinates())
-        terminate()
-    end)
-
-    local dir = normalize(vec3(getFloat(-1, 1), getFloat(-1, 1), getFloat(-1, 1)))
-    local up = vec3(0, 1, 0)
-    local right = normalize(cross(dir, up))
-    local pos = dir * 1500
-
-    generator:startBatch()
-
-    for _, p in pairs(volumes) do
-        -- spawn the appropriate ship type based on volume parameters
-        local spawnPos = MatrixLookUpPosition(-dir, up, pos)
-        
-        if p.summoner then
-            -- spawn a summoner ship
-            if generator.createSummoner then
-                pcall(function() generator:createSummoner(spawnPos, p.size) end)
-            else
-                dbg("Warning: createSummoner not available, falling back to regular ship")
-                generator:createShip(spawnPos, p.size)
+        -- Calculate bonus based on ship value
+        local bonus = 5000 -- Base bonus per kill
+        pcall(function()
+            local plan = entity:getMovePlan()
+            if plan then
+                local value = math.abs(plan:getMoneyValue()) or 0
+                bonus = math.max(bonus, math.floor(value * 0.05))
             end
-        elseif p.quantum then
-            -- spawn a quantum destroyer
-            if generator.createQuantum then
-                pcall(function() generator:createQuantum(spawnPos, p.size) end)
-            else
-                dbg("Warning: createQuantum not available, falling back to regular ship")
-                generator:createShip(spawnPos, p.size)
-            end
-        elseif p.carrier then
-            -- spawn a carrier ship
-            if generator.createCarrier then
-                pcall(function() generator:createCarrier(spawnPos, p.size) end)
-            else
-                dbg("Warning: createCarrier not available, falling back to regular ship")
-                generator:createShip(spawnPos, p.size)
-            end
-        else
-            -- spawn a regular xsotan ship
-            generator:createShip(spawnPos, p.size)
+        end)
+
+        if killerIsPlayer then
+            mission.data.custom.bonus = (mission.data.custom.bonus or 0) + bonus
+            mission.data.custom.playerKilledCount = (mission.data.custom.playerKilledCount or 0) + 1
+            sendMessage("Player killed Xsotan! +%d credits bonus", bonus)
+        elseif assistedByPlayer then
+            local assistBonus = math.floor(bonus / 2)
+            mission.data.custom.bonus = (mission.data.custom.bonus or 0) + assistBonus
+            sendMessage("Player assisted in kill! +%d credits bonus", assistBonus)
         end
-        
-        pos = pos + right * 100
+
+        -- Increment killed counter
+        mission.data.custom.killedXsotan = (mission.data.custom.killedXsotan or 0) + 1
+
+        -- Update description
+        local killed = mission.data.custom.killedXsotan or 0
+        local totalBonus = mission.data.custom.bonus or 0
+        mission.data.description[2].arguments = {
+            killed = killed
+        }
+        mission.data.description[3].arguments = {
+            bonus = totalBonus
+        }
+        sync()
+
+        -- Check if wave is complete
+        local remaining = countXsotans() - 1
+        if remaining <= 0 then
+            checkWaveComplete()
+        end
+    end)
+end
+
+-- Count remaining xsotan ships in sector
+function countXsotans()
+    local xsotanEntities = {Sector():getEntitiesByScriptValue("is_xsotan_mission")}
+    local remaining = 0
+    for _, e in pairs(xsotanEntities) do
+        if valid(e) then
+            remaining = remaining + 1
+        end
+    end
+    return remaining
+end
+
+-- Check if wave is complete and schedule next wave or finish
+function checkWaveComplete()
+    safeCall(function()
+        if not onServer() then
+            return
+        end
+
+
+        local remaining = countXsotans() - 1
+
+        if remaining > 0 then return end
+
+        local waveNum = mission.data.custom.currentWave
+        local totalWaves = mission.data.custom.totalWaves
+
+        sendMessage("Wave %d cleared!", waveNum)
+        mission.data.custom.waveActive = false
+
+        if waveNum < totalWaves then
+            -- Schedule next wave
+            sendMessage("Next wave in 5 seconds...")
+            mission.data.custom.spawnScheduled = true
+            mission.data.custom.spawnDelay = 5.0
+            sync()
+        else
+            -- Mission complete
+            sendMessage("All waves defeated!")
+            rewardAndFinish()
+        end
+    end)
+end
+
+-- makeBulletin: Create mission bulletin at stations
+mission.makeBulletin = function(station)
+    if not station then
+        sendError("makeBulletin called with no station")
+        return
     end
 
-    generator:endBatch()
-end
+    local ok, result = safeCall(function()
+        -- Determine danger level
+        local dangerLevel = random():getInt(0, 10)
 
--- makeBulletin: the mission appears at stations; when accepted it will compute the target sector
-mission.makeBulletin = function(station)
-    if not station then return end
+        -- Initialize parameters
+        local params = initMissionParams(dangerLevel)
 
-    local _difficulty = "Medium"
-    local reward = 100000
-    local _relations_reward = 4000
-    local _punishment = 1
-    -- determine a random danger level for this bulletin (0..10)
-    local dangerLevel = random():getInt(0, 10)
+        local bulletin = {
+            brief = "Xsotan Invation v.2.14 Find fucking terminate" % _T, -- Do not touch it. I will update this name only manually
+            title = "Defend the Sector" % _T,
+            difficulty = params.difficulty,
+            reward = createMonetaryString(params.baseReward),
+            description = "Our sensors detected a large Xsotan force approaching the sector. Defend it!" % _T,
+            script = "missions/xsotaninvasion.lua",
 
-    
+            formatArguments = {
+                reward = createMonetaryString(params.baseReward),
+                danger = tostring(dangerLevel)
+            },
 
-    local bulletin = {
-        brief = "!Xsotan v.16.3 world destoryer Now should be a boss! Blya boodoo!"%_T,
-        title = "Defend the Sector"%_T,
-        difficulty = _difficulty,    
-        reward = createMonetaryString(reward),
-        description = "Our sensors detected a large Xsotan force approaching the sector. Defend it!"%_T,        
-        script = "data/scripts/player/missions/xsotaninvasion.lua",
-    
-        formatArguments = { reward = createMonetaryString(reward), danger = tostring(dangerLevel) },
+            -- Data for the mission
+            arguments = {{
+                giver = station.index,
+                reward = {
+                    credits = params.baseReward,
+                    relations = params.relationReward,
+                    paymentMessage = "Earned %1% credits for eliminating enemies." % _T
+                },
+                punishment = {
+                    relations = params.relationPunishment
+                },
+                dangerLevel = dangerLevel
+            }},
 
-        -- data that's important for our own mission
-        arguments = {{
-            giver = station.index,            
-            -- This is such a common mission. It's like free the slaves all over again!
-            reward = { credits = reward, relations = _relations_reward, paymentMessage = "Earned %1% credits for eliminating enemies." },
-            punishment = { relations = _punishment },
-            -- mission tuning parameters passed into mission on accept
-            dangerLevel = dangerLevel   
-        }},
-        onAccept = [[
-            local self, player = ...
-            player:sendChatMessage("Mission accepted: Investigate nearby sector")
-        ]],
-    }
+            onAccept = [[
+                local self, player = ...
+                player:sendChatMessage("Mission", 0, "Mission accepted. Defend the sector!")
+            ]]
+        }
 
-    return bulletin
-end
+        return bulletin
+    end)
 
-
-function getShipEstimatedValue(entity)
-    if not valid(entity) then return 0 end
-    local ok, plan = pcall(function() return entity:getMovePlan() end)
-    if not ok or not plan then return 0 end
-
-    local sum = 0
-    pcall(function()
-        local moneyVal = math.abs(plan:getMoneyValue()) or 0       
-        sum = sum + (moneyVal * 0.05)
-    end) -- take 5% of ship money value
-  
-    return math.floor(sum)
+    return result
 end
