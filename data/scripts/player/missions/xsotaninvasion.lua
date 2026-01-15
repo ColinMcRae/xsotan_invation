@@ -294,38 +294,14 @@ end
 -- Create wave composition based on danger level
 function createWaveComposition(waveNum, totalWaves, dangerLevel)
     local volumes = {}
-    local baseCount = 2 + math.floor(dangerLevel / 2)
-    local waveScale = waveNum / totalWaves
 
-    -- Scale ship count and types by wave number
-    local shipCount = math.floor(baseCount * (0.5 + waveScale * 1.5))
-
-    for i = 1, shipCount do
-        local size = 2 + random():getInt(0, 3) + math.floor(dangerLevel / 3)
-        local title = "Xsotan Fighter" % _t
-
-        if dangerLevel > 5 and random():getInt(0, 100) < 30 then
-            size = 5 + random():getInt(0, 2)
-            title = "Xsotan Quantum Destroyer" % _t
-            volumes[i] = {
-                size = size,
-                title = title,
-                quantum = true
-            }
-        elseif dangerLevel > 4 and random():getInt(0, 100) < 20 then
-            size = 4 + random():getInt(0, 1)
-            title = "Xsotan Corvette" % _t
-            volumes[i] = {
-                size = size,
-                title = title
-            }
-        else
-            volumes[i] = {
-                size = size,
-                title = title
-            }
-        end
-    end
+    
+    local volumes = {
+                    {size=2, title="Xsotan Fighter"%_t},
+                    {size=8, title="Xsotan Battleship"%_t},
+                    {size=random():getInt(10, 20), title="Xsotan Group Flagship"%_t, summoner=true},
+                    {size=5, title="Xsotan Quantum Destroyer"%_t, quantum=true},
+                }
 
     -- Add special ships in later waves or high danger
     if waveNum >= math.ceil(totalWaves / 2) and dangerLevel > 6 then
@@ -344,7 +320,28 @@ function createWaveComposition(waveNum, totalWaves, dangerLevel)
         })
     end
 
+    -- Later it will be spawned closer to barrier and inside.
+    if waveNum == totalWaves then
+        table.insert(volumes, {size=100, title="Xsotan World Destroyer"%_t})
+    end
+
     return volumes
+end
+
+-- will be used later for shrter ships generation
+function getShipName(size)
+    local names = {
+        [1] = "Xsotan Fighter"%_t,
+        [3] = "Xsotan Corvette"%_t,
+        [4] = "Xsotan Cruiser"%_t,
+        [5] = "Xsotan Battlecruiser"%_t,
+        [8] = "Xsotan Battleship"%_t,
+        [10] = "Xsotan Group Flagship"%_t,
+        [20] = "Sxotan Special Destoryer"%_t,
+        [100] = "Xsotan World Destroyer"%_t
+    }
+
+    return names[size] or "Xsotan Ship"%_t
 end
 
 -- Spawn enemy wave
@@ -367,16 +364,7 @@ function spawnEnemyWave()
 
         -- Create wave composition based on danger level and wave number
         local volumes = createWaveComposition(waveNum, totalWaves, dangerLevel)
-        sendMessage("Debug: Created wave composition with %d ships", #volumes)
-
-        -- Spawn the wave
-        if Spawner and Spawner.createEnemies then
-            sendMessage("Debug: Calling Spawner.createEnemies()")
-            Spawner.createEnemies(volumes, dangerLevel)
-            sendMessage("Debug: Spawner.createEnemies() completed")
-        else
-            sendError("Spawner module or createEnemies function not found!")
-        end
+        Spawner.createEnemies(volumes, dangerLevel)
 
         sync()
     end)
@@ -603,7 +591,7 @@ mission.makeBulletin = function(station)
         local params = initMissionParams(dangerLevel)
 
         local bulletin = {
-            brief = "Xsotan Invation v.2.14 Find fucking terminate" % _T, -- Do not touch it. I will update this name only manually
+            brief = "Xsotan Invation v.3.1 Updating waves" % _T, -- Do not touch it. I will update this name only manually
             title = "Defend the Sector" % _T,
             difficulty = params.difficulty,
             reward = createMonetaryString(params.baseReward),
