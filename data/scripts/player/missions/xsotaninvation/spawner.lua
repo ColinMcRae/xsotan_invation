@@ -1,6 +1,5 @@
 -- Spawner Module for Xsotan Invasion Mission
 -- Manages spawning of ally ships and Xsotan enemies
-
 package.path = package.path .. ";data/scripts/lib/?.lua"
 include("randomext")
 include("utility")
@@ -9,6 +8,8 @@ local AsyncShipGenerator = include("asyncshipgenerator")
 local AsyncXsotanGenerator = include("asyncxsotangenerator")
 local Xsotan = include("story/xsotan")
 local SpawnUtility = include("spawnutility")
+local ShipUtility = include ("shiputility")
+local SectorTurretGenerator = include ("sectorturretgenerator")
 
 local Spawner = {}
 
@@ -19,131 +20,216 @@ local function checkInsideBarrier()
     return insideBarrier
 end
 
+-- Send messages to chat
+------------------------
+------------------------
+------------------------
+------------------------
+-- TODO: Remove later
+local function sendMessage(msg, ...)
+    if not Debug and select('#', ...) == 0 and string.sub(msg, 1, 5) ~= "Debug" then
+        return
+    end
+
+    local text = msg
+    if select('#', ...) > 0 then
+        text = string.format(msg, ...)
+    end
+
+    if onServer() then
+        local ok, err = pcall(function()
+            Sector():broadcastChatMessage("", 3, text)
+        end)
+        if not ok then
+            pcall(function()
+                if Terminal then
+                    Terminal():print(text)
+                end
+            end)
+        end
+    else
+        local p = Player()
+        if p then
+            p:sendChatMessage("Mission", 3, text)
+        end
+    end
+end
+
 -- Spawn an ally ship from the sector's controlling faction
 function Spawner.spawnAlly(dangerLevel)
     local sector = Sector()
-    if not sector then return nil end
-    
+    if not sector then
+        return nil
+    end
+
+    local x, y = sector:getCoordinates()
+    local dist = length(vec2(x, y))
+
     -- Check if inside barrier
     local insideBarrier = checkInsideBarrier()
-    
+
     -- Get the faction that controls this sector, or nearest faction if none
     local controllingFaction = Galaxy():getNearestFaction(Sector():getCoordinates())
-  
-      
+
     local faction = Faction(controllingFaction)
-    if not faction then return nil end
-    
-    -- Generate ally ship with size based on danger level
-    local shipSize = 5 + math.floor(dangerLevel / 2)
-    
-    -- Create async generator for ally ship
-    local generator = AsyncShipGenerator(nil, function(generated)
-        if generated and #generated > 0 then
-            local ship = generated[1]
-            if valid(ship) then
-                ship.faction = controllingFaction
-                ship:setName("Ally"%_T)
-                ship:getAI():setMode(AIMode.Patrol)
-                
-                -- Mark as ally
-                ship:setValue("is_mission_ally", true)
-            end
-        end
-    end)
-    
-    local dir = normalize(vec3(getFloat(-1, 1), getFloat(-1, 1), getFloat(-1, 1)))
-    local up = vec3(0, 1, 0)
-    local spawnPos = MatrixLookUpPosition(-dir, up, dir * 1500)
-    
-    generator:startBatch()
-    generator:createShip(spawnPos, shipSize)
-    generator:endBatch()
+    sendMessage("Ally faction: %s", tostring(controllingFaction.name))
+    if not faction then
+        return nil
+    end
+    --TODO: Generate ally ships like in enitydbg.
+    --Before barrier amount of ships will be larger.
+    --For extreme danger levels, ships will be huge and powerful, but they can't defend sector without player help. 
+ 
+end
+
+function Spawner.spawnEnemyWave(dangerLevel, waveNum, totalWaves)
+    if not onServer() then
+        return
+    end
+
+    -- Create wave composition based on danger level and wave number
+    local volumes = createWaveComposition(waveNum, totalWaves, dangerLevel)
+    Spawner.createEnemies(volumes, dangerLevel)
+
+    sync()
+end
+
+-- will be used later for shrter ships generation
+function getShipName(size)
+    local names = {
+        [1] = "Xsotan Fighter" % _t,
+        [3] = "Xsotan Corvette" % _t,
+        [4] = "Xsotan Cruiser" % _t,
+        [5] = "Xsotan Battlecruiser" % _t,
+        [8] = "Xsotan Battleship" % _t,
+        [10] = "Xsotan Group Flagship" % _t,
+        [20] = "Sxotan Special Destoryer" % _t,
+        [100] = "Xsotan World Destroyer" % _t
+    }
+
+    return names[size] or "Xsotan Ship" % _t
+end
+
+-- Create wave composition based on danger level
+function createWaveComposition(waveNum, totalWaves, dangerLevel)
+    local volumes = {}
+    local volumes = {
+        {size = 2, title = "Xsotan Fighter" % _t},
+        {size = 8, title = "Xsotan Battleship" % _t},
+        {size = random():getInt(10, 20), title = "Xsotan Group Flagship" % _t, summoner = true},
+        {size = 5, title = "Xsotan Quantum Destroyer" % _t, quantum = true}
+    }
+    -- Add special ships in later waves or high danger
+    if waveNum >= math.ceil(totalWaves / 2) and dangerLevel > 6 then
+        table.insert(volumes, {size = 7, title = "Xsotan Summoner" % _t, summoner = true})
+    end
+    if waveNum == totalWaves and dangerLevel >= 8 then
+        table.insert(volumes, {size = 10, title = "Xsotan Carrier" % _t, carrier = true})
+    end
+    -- Later it will be spawned closer to barrier and inside.
+    if waveNum == totalWaves then
+        table.insert(volumes, {size = 100, title = "Xsotan World Destroyer" % _t})
+    end
+    return volumes
 end
 
 -- Create Xsotan enemies with support for special ship types
 function Spawner.createEnemies(volumes, dangerLevel)
     local sector = Sector()
     local xsotanFaction = Xsotan.getFaction()
-    
-    if not sector or not xsotanFaction then return end
-    
-    -- Set Xsotan relations to war with all present factions
-    local factions = {sector:getPresentFactions()}
-    local galaxy = Galaxy()
-    
-    for _, factionIndex in pairs(factions) do
-        local faction = Faction(factionIndex)
-        if faction then
-            -- Set Xsotan faction as aggressive towards all
-            if faction.isAIFaction then
-                galaxy:setFactionRelations(xsotanFaction, faction, -100000)
-                galaxy:setFactionRelationStatus(xsotanFaction, faction, RelationStatus.War)
-            else
-                galaxy:setFactionRelations(xsotanFaction, faction, 0, false, false)
-                galaxy:setFactionRelationStatus(xsotanFaction, faction, RelationStatus.Neutral, false, false)
-            end
-        end
+
+    if not sector or not xsotanFaction then
+        return
     end
+
+    -- Get sector coordinates for scaling
+    local x, y = sector:getCoordinates()
+    local dist = length(vec2(x, y))
     
-    -- Create the enemies
-    local generator = AsyncXsotanGenerator(nil, function(generated)
-        if generated then
-            for i, entity in pairs(generated) do
-                if valid(entity) then
-                    local volumeEntry = volumes[i]
-                    if volumeEntry and volumeEntry.title then
-                        entity.title = volumeEntry.title
-                        entity.crew = entity.idealCrew
-                    end
-                    
-                    -- Mark as mission xsotan
-                    entity:setValue("is_xsotan_mission", true)
-                    local mid = entity.index and entity.index.string or tostring(entity.id)
-                    entity:setValue("xsotan_mission_id", mid)
-                    
-                    -- Make aggressive towards all factions
-                    ShipAI(entity.id):setAggressive()
-                    
-                    -- Register all player factions as enemies
-                    local players = {sector:getPlayers()}
-                    for _, player in pairs(players) do
-                        if player and player.index then
-                            pcall(function() ShipAI(entity.id):registerEnemyFaction(player.index) end)
-                        end
-                    end
-                end
-            end
-        end
-        
-        -- Add enemy buffs
-        SpawnUtility.addEnemyBuffs(generated)
-    end)
-    
+    -- Balancing tunung
+    local centralFactor = math.max(0, 1.0 - dist / 500.0)    
+    local sectorVolumeScale = 1.0 + centralFactor * 9.0    
+    local dangerScale = 1.0 + (dangerLevel / 2.0)    
+    local totalVolumeScale = sectorVolumeScale * dangerScale
+
+
     local dir = normalize(vec3(getFloat(-1, 1), getFloat(-1, 1), getFloat(-1, 1)))
     local up = vec3(0, 1, 0)
     local right = normalize(cross(dir, up))
     local pos = dir * 1500
-    
-    generator:startBatch()
-    
+
+    --generator:startBatch()
+
     for _, p in pairs(volumes) do
         local spawnPos = MatrixLookUpPosition(-dir, up, pos)
         
-        if p.summoner then
-            pcall(function() generator:createSummoner(spawnPos, p.size) end)
-        elseif p.quantum then
-            pcall(function() generator:createQuantum(spawnPos, p.size) end)
-        elseif p.carrier then
-            pcall(function() generator:createCarrier(spawnPos, p.size) end)
+        -- Refined size calculation using our scaling algorithm
+        -- p.size is the base class size, multiplied by our calculated scales
+        --local size = p.size * totalVolumeScale * random():getFloat(0.9, dangerScale)
+        local size = p.size
+        size = math.max(1.0, size) -- Ensure ships aren't microscopic at the edge
+
+        if p.summoner then          
+            enemy = Xsotan.createSummoner(spawnPos, size)          
+        elseif p.quantum then           
+            enemy = Xsotan.createQuantum(spawnPos, size)        
+        elseif p.carrier then        
+            enemy = Xsotan.createCarrier(spawnPos, size)  
         else
-            generator:createShip(spawnPos, p.size)
+            enemy = Xsotan.createShip(spawnPos, size)
         end
+
+        local distance = enemy:getBoundingSphere().radius + 20
+        pos = pos + right * distance        
+        pos = pos + right * distance + 20
+
+        enemy.title = p.title
+        enemy:setValue("is_xsotan_mission", true)
         
-        pos = pos + right * 100
+        -- Set aggressive towards player
+        -- Does not have effect
+        local players = {sector:getPlayers()}
+        for _, player in pairs(players) do
+            if player and player.index then
+                pcall(function()
+                    ShipAI(enemy.id):registerEnemyFaction(player.index)
+                end)
+            end
+        end     
+        ----------------
+        --ShipAI(enemy.id):setAggressive()
+
+
+
+
+
+        -- Equip ship
+        local shipOmicron = enemy.firePower  
+        sendMessage("Debug: Spawned Xsotan ship '%s', with Omicron Level: %d", enemy.title, shipOmicron)
     end
-    
-    generator:endBatch()
+
+    --generator:endBatch()
 end
+
+local function equipShip(ship, expectedOmicron, x, y, rarity)
+--[[     Rarity(RarityType.Exceptional)
+    Rarity(RarityType.Exceptional)
+    Rarity(RarityType.Legendary) ]]
+
+    local rarity = rarity or Rarity(RarityType.Exceptional)
+    local chaingunTurret = SectorTurretGenerator():generate(x, y, nil, rarity, WeaponType.ChainGun)
+    local laserTurret = SectorTurretGenerator():generate(x, y, nil, rarity, WeaponType.Laser)
+    local plasmaTurret = SectorTurretGenerator():generate(x, y, nil, rarity, WeaponType.PlasmaGun)
+    local railgunTurret = SectorTurretGenerator():generate(x, y, nil, rarity, WeaponType.RailGun)
+
+    --Add turrets to get nise firepower
+    --while (expectedOmicron > ship.firePower) do
+        --ShipUtility.addTurretsToCraft(ship, chaingunTurret, 1, 20)
+        --ShipUtility.addTurretsToCraft(ship, laserTurret, 1, 20)
+        --ShipUtility.addTurretsToCraft(ship, plasmaTurret, 1, 20)
+        --ShipUtility.addTurretsToCraft(ship, railgunTurret, 1, 20)
+    --end
+end
+
 
 return Spawner

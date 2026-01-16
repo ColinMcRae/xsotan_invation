@@ -191,6 +191,9 @@ mission.phases[1].onBeginServer = function()
     mission.data.custom.spawnScheduled = false
     mission.data.custom.spawnDelay = 0
 
+    --Ally spawner tracking
+    mission.data.custom.allySpawned = false
+
     -- Initialize kill tracking
     mission.data.custom.killedXsotan = 0
     mission.data.custom.bonus = 0
@@ -238,7 +241,7 @@ mission.phases[1].onTargetLocationEntered = function()
     -- Schedule first wave spawn
     mission.data.custom.spawnScheduled = true
     mission.data.custom.spawnDelay = 5.0
-
+  
     sync()
 end
 
@@ -259,6 +262,11 @@ function checkMissionStatus(timeStep)
     if not MissionUT.playerInTargetSector(player, mission.data.location) then
         return
     end
+
+    if not mission.data.custom.allySpawned then
+         Spawner.spawnAlly(dangerLevel)
+         mission.data.custom.allySpawned = true
+    end
         
     if mission.data.custom.waveActive then
         local remaining = countXsotans()
@@ -278,7 +286,11 @@ function checkMissionStatus(timeStep)
                 sendMessage("Debug: Spawning next wave now! (delay was %.1f)", mission.data.custom.spawnDelay)
                 mission.data.custom.spawnScheduled = false
                 mission.data.custom.waveActive = true
-                spawnEnemyWave()
+                mission.data.custom.currentWave = (mission.data.custom.currentWave or 0) + 1
+                sendMessage("Wave %d/%d incoming! (Danger level: %d)", mission.data.custom.currentWave, 
+                                                                       mission.data.custom.totalWaves, 
+                                                                       mission.data.custom.params.dangerLevel)
+                Spawner.spawnEnemyWave(mission.data.custom.params.dangerLevel, mission.data.custom.currentWave, mission.data.custom.totalWaves)
             end
         end
     end
@@ -288,85 +300,6 @@ end
 mission.phases[1].updateServer = function(timeStep)
     safeCall(function()
         checkMissionStatus(timeStep)
-    end)
-end
-
--- Create wave composition based on danger level
-function createWaveComposition(waveNum, totalWaves, dangerLevel)
-    local volumes = {}
-
-    
-    local volumes = {
-                    {size=2, title="Xsotan Fighter"%_t},
-                    {size=8, title="Xsotan Battleship"%_t},
-                    {size=random():getInt(10, 20), title="Xsotan Group Flagship"%_t, summoner=true},
-                    {size=5, title="Xsotan Quantum Destroyer"%_t, quantum=true},
-                }
-
-    -- Add special ships in later waves or high danger
-    if waveNum >= math.ceil(totalWaves / 2) and dangerLevel > 6 then
-        table.insert(volumes, {
-            size = 7,
-            title = "Xsotan Summoner" % _t,
-            summoner = true
-        })
-    end
-
-    if waveNum == totalWaves and dangerLevel >= 8 then
-        table.insert(volumes, {
-            size = 10,
-            title = "Xsotan Carrier" % _t,
-            carrier = true
-        })
-    end
-
-    -- Later it will be spawned closer to barrier and inside.
-    if waveNum == totalWaves then
-        table.insert(volumes, {size=100, title="Xsotan World Destroyer"%_t})
-    end
-
-    return volumes
-end
-
--- will be used later for shrter ships generation
-function getShipName(size)
-    local names = {
-        [1] = "Xsotan Fighter"%_t,
-        [3] = "Xsotan Corvette"%_t,
-        [4] = "Xsotan Cruiser"%_t,
-        [5] = "Xsotan Battlecruiser"%_t,
-        [8] = "Xsotan Battleship"%_t,
-        [10] = "Xsotan Group Flagship"%_t,
-        [20] = "Sxotan Special Destoryer"%_t,
-        [100] = "Xsotan World Destroyer"%_t
-    }
-
-    return names[size] or "Xsotan Ship"%_t
-end
-
--- Spawn enemy wave
-function spawnEnemyWave()
-    safeCall(function()
-        if not onServer() then
-            sendMessage("Debug: spawnEnemyWave called on client, returning")
-            return
-        end
-
-        mission.data.custom.currentWave = (mission.data.custom.currentWave or 0) + 1
-        local waveNum = mission.data.custom.currentWave
-        local totalWaves = mission.data.custom.totalWaves or 3
-        local params = mission.data.custom.params or {
-            dangerLevel = 5
-        }
-        local dangerLevel = params.dangerLevel or 5
-
-        sendMessage("Wave %d/%d incoming! (Danger level: %d)", waveNum, totalWaves, dangerLevel)
-
-        -- Create wave composition based on danger level and wave number
-        local volumes = createWaveComposition(waveNum, totalWaves, dangerLevel)
-        Spawner.createEnemies(volumes, dangerLevel)
-
-        sync()
     end)
 end
 
@@ -433,9 +366,7 @@ function rewardAndFinish()
             end)
         end
 
-        -- Complete the mission
-        sendMessage("Mission accomplished! Returning to sector...")
-
+                
         -- Unregister sector callback
         if mission.data.callbackRegistered and onServer() then
             pcall(function()
@@ -503,7 +434,7 @@ function Mission_onEntityDestroyed(index)
         if killerIsPlayer then
             mission.data.custom.bonus = (mission.data.custom.bonus or 0) + bonus
             mission.data.custom.playerKilledCount = (mission.data.custom.playerKilledCount or 0) + 1
-            sendMessage("Player killed Xsotan! +%d credits bonus", bonus)
+            --sendMessage("Player killed Xsotan! +%d credits bonus", bonus)
         elseif assistedByPlayer then
             local assistBonus = math.floor(bonus / 2)
             mission.data.custom.bonus = (mission.data.custom.bonus or 0) + assistBonus
@@ -559,12 +490,12 @@ function checkWaveComplete()
         local waveNum = mission.data.custom.currentWave
         local totalWaves = mission.data.custom.totalWaves
 
-        sendMessage("Wave %d cleared!", waveNum)
+        --sendMessage("Wave %d cleared!", waveNum)
         mission.data.custom.waveActive = false
 
         if waveNum < totalWaves then
             -- Schedule next wave
-            sendMessage("Next wave in 5 seconds...")
+          --  sendMessage("Next wave in 5 seconds...")
             mission.data.custom.spawnScheduled = true
             mission.data.custom.spawnDelay = 5.0
             sync()
@@ -591,7 +522,7 @@ mission.makeBulletin = function(station)
         local params = initMissionParams(dangerLevel)
 
         local bulletin = {
-            brief = "Xsotan Invation v.3.1 Updating waves" % _T, -- Do not touch it. I will update this name only manually
+            brief = "Xsotan Invation v.4.4 Switched to Xsotan spawner. AGGRESSIVE" % _T, -- Do not touch it. I will update this name only manually
             title = "Defend the Sector" % _T,
             difficulty = params.difficulty,
             reward = createMonetaryString(params.baseReward),
