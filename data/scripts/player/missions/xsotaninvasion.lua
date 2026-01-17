@@ -264,8 +264,10 @@ function checkMissionStatus(timeStep)
     end
 
     if not mission.data.custom.allySpawned then
-         Spawner.spawnAlly(dangerLevel)
-         mission.data.custom.allySpawned = true
+        mission.data.custom.allySpawned = true 
+        dbg("Spawning ally ships in sector")        
+        Spawner.spawnAlly(dangerLevel)
+         
     end
         
     if mission.data.custom.waveActive then
@@ -522,7 +524,7 @@ mission.makeBulletin = function(station)
         local params = initMissionParams(dangerLevel)
 
         local bulletin = {
-            brief = "Xsotan Invation v.4.4 Switched to Xsotan spawner. AGGRESSIVE" % _T, -- Do not touch it. I will update this name only manually
+            brief = "Xsotan Invation v.5.3 Spawning ally" % _T, -- Do not touch it. I will update this name only manually
             title = "Defend the Sector" % _T,
             difficulty = params.difficulty,
             reward = createMonetaryString(params.baseReward),

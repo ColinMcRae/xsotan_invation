@@ -4,7 +4,10 @@ package.path = package.path .. ";data/scripts/lib/?.lua"
 include("randomext")
 include("utility")
 
+local Debug = true
+
 local AsyncShipGenerator = include("asyncshipgenerator")
+local ShipGenerator = include("shipgenerator")
 local AsyncXsotanGenerator = include("asyncxsotangenerator")
 local Xsotan = include("story/xsotan")
 local SpawnUtility = include("spawnutility")
@@ -18,6 +21,70 @@ local function checkInsideBarrier()
     local insideBarrier = false
     -- TODO: Implement barrier checking logic later
     return insideBarrier
+end
+
+local function equipShip(ship, expectedOmicron, x, y, rarity, params)
+    local params = params or {}
+
+    --[[     Rarity(RarityType.Exceptional)
+    Rarity(RarityType.Exceptional)
+    Rarity(RarityType.Legendary) ]]
+    ship.crew = ship.idealCrew
+    ship:setCaptain(CaptainGenerator():generate())
+    local neededSockets = ship:getNumArmedTurrets()
+
+    for i = 2, neededSockets, 4 do
+        local turretSubystem = SystemUpgradeTemplate("data/scripts/systems/militarytcs.lua", rarity, UpgradeGenerator():getUpgradeSeed(x, y, "data/cripts/systems/militarytcs.lua", rarity))
+        ShipSystem(ship.id):addUpgrade(turretSubystem, true)
+    end
+
+    local rarity = rarity or Rarity(RarityType.Exceptional)
+
+    -- weapons is array of objects. Fix it propertly, so we can have access to turrets like weapons [i]
+
+    local weapons = {
+        SectorTurretGenerator():generate(x, y, nil, rarity, WeaponType.ChainGun),
+        SectorTurretGenerator():generate(x, y, nil, rarity, WeaponType.Laser),
+        SectorTurretGenerator():generate(x, y, nil, rarity, WeaponType.PlasmaGun),
+        SectorTurretGenerator():generate(x, y, nil, rarity, WeaponType.RailGun)
+    }
+
+
+    --Add turrets to get nise firepower
+    --while (expectedOmicron > ship.firePower) do
+        --ShipUtility.addTurretsToCraft(ship, chaingunTurret, 1, 20)
+        --ShipUtility.addTurretsToCraft(ship, laserTurret, 1, 20)
+        --ShipUtility.addTurretsToCraft(ship, plasmaTurret, 1, 20)
+        --ShipUtility.addTurretsToCraft(ship, railgunTurret, 1, 20)
+    --end
+
+    --ShipUtility.addTurretsToCraft(entity, turret, numTurrets, maxNumTurrets)
+    
+        local randomIndex = 0
+        local turret = weapons[randomIndex]
+    repeat
+        randomIndex = random():getInt(1, #weapons)
+        turret = weapons[randomIndex]
+        ShipUtility.addTurretsToCraft(ship, turret, random():getInt(1, 3), 20)
+    until(ship.firePower > expectedOmicron )
+   
+
+end
+
+local function getShipOmicron(x, y)
+    local dist = length(vec2(x, y))
+    -- damage scales from 50 to 125000
+    return math.floor(((501 - dist) / 10) ^ 3.0) + 50
+end
+
+local function getShipShields(x, y)
+    local dist = length(vec2(x, y))
+    -- Shields goes from 0 to 1.000.000
+    return math.floor(((501 - dist) / 10) ^ 4.0 / 4)
+end
+
+local function getShipVolume()
+    return Balancing_GetSectorShipVolume(Sector():getCoordinates()) * Balancing_GetShipVolumeDeviation()
 end
 
 -- Send messages to chat
@@ -71,15 +138,26 @@ function Spawner.spawnAlly(dangerLevel)
     -- Get the faction that controls this sector, or nearest faction if none
     local controllingFaction = Galaxy():getNearestFaction(Sector():getCoordinates())
 
-    local faction = Faction(controllingFaction)
+    local faction = Galaxy():getNearestFaction(x, y)    
     sendMessage("Ally faction: %s", tostring(controllingFaction.name))
-    if not faction then
-        return nil
-    end
+    
     --TODO: Generate ally ships like in enitydbg.
     --Before barrier amount of ships will be larger.
     --For extreme danger levels, ships will be huge and powerful, but they can't defend sector without player help. 
- 
+    local dir = normalize(vec3(getFloat(-1, 1), getFloat(-1, 1), getFloat(-1, 1)))
+    local up = vec3(0, 1, 0)
+    local right = normalize(cross(dir, up))
+    local pos = dir * 1500
+     
+    --generator:createCarrier(faction, MatrixLookUpPosition(-dir, up, pos))
+
+    --ship = generator:createFlagShip(faction, MatrixLookUpPosition(-dir, up, pos))
+    --ShipGenerator.createMilitaryShip(faction, position, volume)
+    --ShipGenerator.createCarrier(faction, position, fighters)
+    ship = ShipGenerator.createDefender(faction, MatrixLookUpPosition(-dir, up, pos))
+    
+    --equipShip(ship, 10000, x, y, 5)        
+    ship.shieldMaxDurability = getShipShields(x, y) * random():getFloat(0.8, 1.2)
 end
 
 function Spawner.spawnEnemyWave(dangerLevel, waveNum, totalWaves)
@@ -156,7 +234,7 @@ function Spawner.createEnemies(volumes, dangerLevel)
     local dir = normalize(vec3(getFloat(-1, 1), getFloat(-1, 1), getFloat(-1, 1)))
     local up = vec3(0, 1, 0)
     local right = normalize(cross(dir, up))
-    local pos = dir * 1500
+    local pos = dir * random():getInt(2000, 3500)
 
     --generator:startBatch()
 
@@ -211,25 +289,6 @@ function Spawner.createEnemies(volumes, dangerLevel)
     --generator:endBatch()
 end
 
-local function equipShip(ship, expectedOmicron, x, y, rarity)
---[[     Rarity(RarityType.Exceptional)
-    Rarity(RarityType.Exceptional)
-    Rarity(RarityType.Legendary) ]]
-
-    local rarity = rarity or Rarity(RarityType.Exceptional)
-    local chaingunTurret = SectorTurretGenerator():generate(x, y, nil, rarity, WeaponType.ChainGun)
-    local laserTurret = SectorTurretGenerator():generate(x, y, nil, rarity, WeaponType.Laser)
-    local plasmaTurret = SectorTurretGenerator():generate(x, y, nil, rarity, WeaponType.PlasmaGun)
-    local railgunTurret = SectorTurretGenerator():generate(x, y, nil, rarity, WeaponType.RailGun)
-
-    --Add turrets to get nise firepower
-    --while (expectedOmicron > ship.firePower) do
-        --ShipUtility.addTurretsToCraft(ship, chaingunTurret, 1, 20)
-        --ShipUtility.addTurretsToCraft(ship, laserTurret, 1, 20)
-        --ShipUtility.addTurretsToCraft(ship, plasmaTurret, 1, 20)
-        --ShipUtility.addTurretsToCraft(ship, railgunTurret, 1, 20)
-    --end
-end
 
 
 return Spawner
