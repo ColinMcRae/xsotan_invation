@@ -134,6 +134,8 @@ local function initMissionParams(dangerLevel)
         params.difficulty = "Insane" % _T
     end
 
+    params.difficulty = "Testing" % _T
+
     -- Calculate reward based on danger level
     params.baseReward = 50000 + (dangerLevel * 10000)
     params.relationReward = 2000 + (dangerLevel * 500)
@@ -524,7 +526,7 @@ mission.makeBulletin = function(station)
         local params = initMissionParams(dangerLevel)
 
         local bulletin = {
-            brief = "Xsotan Invation v.5.3 Spawning ally" % _T, -- Do not touch it. I will update this name only manually
+            brief = "Xsotan Invation v.5.6 Still fixing ships equip" % _T, -- Do not touch it. I will update this name only manually
             title = "Defend the Sector" % _T,
             difficulty = params.difficulty,
             reward = createMonetaryString(params.baseReward),
