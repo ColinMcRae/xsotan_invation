@@ -14,9 +14,9 @@ local ShipGenerator = include("shipgenerator")
 local AsyncXsotanGenerator = include("asyncxsotangenerator")
 local Xsotan = include("story/xsotan")
 local SpawnUtility = include("spawnutility")
-local ShipUtility = include ("shiputility")
-local SectorTurretGenerator = include ("sectorturretgenerator")
-local UpgradeGenerator = include ("upgradegenerator")
+local ShipUtility = include("shiputility")
+local SectorTurretGenerator = include("sectorturretgenerator")
+local UpgradeGenerator = include("upgradegenerator")
 
 local Spawner = {}
 
@@ -68,47 +68,51 @@ end
 
 local function equipShip(ship, expectedOmicron, x, y, rarity, params)
     local params = params or {}
-    sendMessage("Debug: Trying to equip ship. %s", ship.title)
-    local rarity = Rarity(RarityType.Exceptional)  -- For Exceptional (3); use RarityType.Legendary for 5
+    --sendMessage("Debug: Trying to equip ship. %s", ship.title)
+    local rarity = rarity or Rarity(random:getInt(3, 5)) -- For Exceptional (3); use RarityType.Legendary for 5
 
-    if not ship then return end
+    if not ship then
+        return
+    end
 
     --[[     Rarity(RarityType.Exceptional)
     Rarity(RarityType.Exceptional)
     Rarity(RarityType.Legendary) ]]
     ship.crew = ship.idealCrew
-    --ship:setCaptain(CaptainGenerator():generate()) -- Include captaingenerator
+    -- ship:setCaptain(CaptainGenerator():generate()) -- Include captaingenerator
     local neededSockets = ship:getNumArmedTurrets()
 
     for i = 2, neededSockets, 4 do
-        local turretSubystem = SystemUpgradeTemplate("data/scripts/systems/militarytcs.lua", rarity, UpgradeGenerator():getUpgradeSeed(x, y, "data/cripts/systems/militarytcs.lua", rarity))
+        local turretSubystem = SystemUpgradeTemplate("data/scripts/systems/militarytcs.lua", rarity,
+            UpgradeGenerator():getUpgradeSeed(x, y, "data/cripts/systems/militarytcs.lua", rarity))
         ShipSystem(ship.id):addUpgrade(turretSubystem, true)
     end
-  
+
     -- weapons is array of objects. Fix it propertly, so we can have access to turrets like weapons [i]
-    --WeaponType.Cannon
-    --PulseCannon
-    local weapons = {        
-        SectorTurretGenerator():generate(x, y, nil, rarity, WeaponType.Laser),
-        SectorTurretGenerator():generate(x, y, nil, rarity, WeaponType.PlasmaGun),
-        SectorTurretGenerator():generate(x, y, nil, rarity, WeaponType.RailGun),
-        SectorTurretGenerator():generate(x, y, nil, rarity, WeaponType.Cannon),
-        SectorTurretGenerator():generate(x, y, nil, rarity, WeaponType.PulseCannon)
-    }
-    
-   
-    --ShipUtility.addTurretsToCraft(entity, turret, numTurrets, maxNumTurrets)
-    
+    -- WeaponType.Cannon
+    -- PulseCannon
+    local weapons = {SectorTurretGenerator():generate(x, y, nil, rarity, WeaponType.Laser),
+                     SectorTurretGenerator():generate(x, y, nil, rarity, WeaponType.PlasmaGun),
+                     SectorTurretGenerator():generate(x, y, nil, rarity, WeaponType.RailGun),
+                     SectorTurretGenerator():generate(x, y, nil, rarity, WeaponType.Cannon),
+                     SectorTurretGenerator():generate(x, y, nil, rarity, WeaponType.PulseCannon)}
+
+    -- ShipUtility.addTurretsToCraft(entity, turret, numTurrets, maxNumTurrets)
+
     local randomIndex = random():getInt(1, #weapons)
     local turret = weapons[randomIndex]
     ShipUtility.addTurretsToCraft(ship, turret, random():getInt(2, 10), 20)
 
-    --TODO: make loop with prevention against infinity
-    --repeat
-    --    randomIndex = random():getInt(1, #weapons)
-    --    turret = weapons[randomIndex]
-    --    ShipUtility.addTurretsToCraft(ship, turret, random():getInt(1, 3), 20)
-    --until(ship.firePower > expectedOmicron )   
+    local iterations = 80
+    while true do
+        iterations = iterations - 1
+        if ship.firePower >= expectedOmicron or iterations <= 0 then
+            break
+        end
+        randomIndex = random():getInt(1, #weapons)
+        turret = weapons[randomIndex]
+        ShipUtility.addTurretsToCraft(ship, turret, random():getInt(1, 3), 20)
+    end
 end
 
 local function getShipOmicron(x, y)
@@ -127,6 +131,27 @@ local function getShipVolume()
     return Balancing_GetSectorShipVolume(Sector():getCoordinates()) * Balancing_GetShipVolumeDeviation()
 end
 
+local function addLoot(ship)
+ 
+    -- insert lot of loot
+--[[     for i = 1, random():getInt(3, 12) do
+        local rarity = Rarity(random():getInt(RarityType.Common, RarityType.Legendary))
+        local x, y = Sector():getCoordinates()
+        local upgrade = UpgradeGenerator.generate(x, y, rarity)
+        ship:insert(upgrade)
+    end
+
+    for i = 1, random():getInt(5, 10) do
+        local rarity = Rarity(random():getInt(RarityType.Common, RarityType.Legendary))
+        local x, y = Sector():getCoordinates()
+        local weaponType = randomEntry(WeaponTypes.getAllTypes())
+        local turret = SectorTurretGenerator.generate(x, y, 0, rarity, weaponType)
+        ship:insert(InventoryTurret(turret))
+    end ]]
+end
+-----------------------------------------------------
+--- END LOCAL FUNCTIONS
+-----------------------------------------------------
 
 -- Spawn an ally ship from the sector's controlling faction
 function Spawner.spawnAlly(dangerLevel)
@@ -144,32 +169,61 @@ function Spawner.spawnAlly(dangerLevel)
     -- Get the faction that controls this sector, or nearest faction if none
     local controllingFaction = Galaxy():getNearestFaction(Sector():getCoordinates())
 
-    local faction = Galaxy():getNearestFaction(x, y)    
+    local faction = Galaxy():getNearestFaction(x, y)
     sendMessage("Ally faction: %s", tostring(controllingFaction.name))
-    
-    --TODO: Generate ally ships like in enitydbg.
-    --Before barrier amount of ships will be larger.
-    --For extreme danger levels, ships will be huge and powerful, but they can't defend sector without player help. 
+
+    -- TODO: Generate ally ships like in enitydbg.
+    -- Before barrier amount of ships will be larger.
+    -- For extreme danger levels, ships will be huge and powerful, but they can't defend sector without player help. 
     local dir = normalize(vec3(getFloat(-1, 1), getFloat(-1, 1), getFloat(-1, 1)))
     local up = vec3(0, 1, 0)
     local right = normalize(cross(dir, up))
     local pos = dir * 1500
-     
-    --generator:createCarrier(faction, MatrixLookUpPosition(-dir, up, pos))
 
-    --ship = generator:createFlagShip(faction, MatrixLookUpPosition(-dir, up, pos))
-    --ShipGenerator.createMilitaryShip(faction, position, volume)
-    --ShipGenerator.createCarrier(faction, position, fighters)
-    ship = ShipGenerator.createDefender(faction, MatrixLookUpPosition(-dir, up, pos))
+    -- generator:createCarrier(faction, MatrixLookUpPosition(-dir, up, pos))
 
-    if not valid(ship) then  -- Nil check: If createDefender failed
-        sendMessage("Debug: Failed to create defender ship!")
-        return nil
+    -- ship = generator:createFlagShip(faction, MatrixLookUpPosition(-dir, up, pos))
+    -- ShipGenerator.createMilitaryShip(faction, position, volume)
+    -- ShipGenerator.createCarrier(faction, position, fighters)
+
+    local volumes = {
+        {size = 5, title = "Special Forces Corvette" % _t}, 
+        {size = 12, title = "Special Forces Cruiser" % _t}, 
+        {size = 24, title = "Special Forces Battleship" % _t}, 
+        {size = random():getInt(20, 50), title = "Special Forces Carrier" % _t, carrier = true}
+    }
+
+    --local shipsCount = random():getInt(2, 1 + math.floor(dangerLevel / 2))
+    local shipsCount = 5 + math.floor(dangerLevel / 2)
+    for i = 1, shipsCount do
+        local p = volumes[random():getInt(1, #volumes)]
+        local spawnPos = MatrixLookUpPosition(-dir, up, pos)
+        local ship = nil
+
+        if p.carrier then
+            ship = ShipGenerator.createCarrier(faction, spawnPos, random():getInt(4, 8))
+        else
+            ship = ShipGenerator.createMilitaryShip(faction, spawnPos, p.size * random():getFloat(1, 4))
+        end
+
+        if valid(ship) then
+            ship.title = p.title
+            -- sendMessage("Debug: Spawned ally ship '%s'", ship.title)
+
+            local distance = ship:getBoundingSphere().radius + 20
+            pos = pos + right * distance        
+            pos = pos + right * distance + 20
+
+            ship.shieldMaxDurability = getShipShields(x, y) * random():getFloat(0.8, 1.2)
+            ship:healShield(ship.shieldMaxDurability)
+            local expectedOmicron = getShipOmicron(x, y) * p.size
+            equipShip(ship, expectedOmicron, x, y, Rarity(5))
+            ship:addScript("ai/patrol")
+            --shipAI(ship.id):setAggressive()
+        else
+            sendMessage("Debug: Failed to create ally ship!")
+        end
     end
-    
-    --equipShip(ship, 10000, x, y, 5)        
-    ship.shieldMaxDurability = getShipShields(x, y) * random():getFloat(0.8, 1.2)
-    ship:healShield(ship.shieldMaxDurability)
 end
 
 function Spawner.spawnEnemyWave(dangerLevel, waveNum, totalWaves)
@@ -180,6 +234,7 @@ function Spawner.spawnEnemyWave(dangerLevel, waveNum, totalWaves)
     -- Create wave composition based on danger level and wave number
     local volumes = createWaveComposition(waveNum, totalWaves, dangerLevel)
     Spawner.createEnemies(volumes, dangerLevel)
+    Xsotan.aggroAll()
 
     sync()
 end
@@ -203,22 +258,40 @@ end
 -- Create wave composition based on danger level
 function createWaveComposition(waveNum, totalWaves, dangerLevel)
     local volumes = {}
-    local volumes = {
-        {size = 2, title = "Xsotan Fighter" % _t},
-        {size = 8, title = "Xsotan Battleship" % _t},
-        {size = random():getInt(10, 20), title = "Xsotan Group Flagship" % _t, summoner = true},
-        {size = 5, title = "Xsotan Quantum Destroyer" % _t, quantum = true}
+    local shipClasses = {
+        {size = random():getInt(1, 3), title = "Xsotan Fighter" % _t}, 
+        {size = random():getInt(2, 5), title = "Xsotan Frigate" % _t}, 
+        {size = random():getInt(3, 6), title = "Xsotan Cruiser" % _t}, 
+        {size = random():getInt(5, 9), title = "Xsotan Battleship" % _t}, 
+        {size = random():getInt(5, 20), title = "Xsotan Quantum Destroyer" % _t, quantum = true}
     }
+    if dangerLevel >= 7 then
+        table.insert(shipClasses, {size = random():getInt(5, 20), title = "Xsotan Carrier" % _t, carrier = true})
+    end
+    if dangerLevel >= 10 then
+        table.insert(shipClasses, {size = random():getInt(10, 50), title = "Xsotan Mothership" % _t, carrier = true})
+        table.insert(shipClasses, {size = random():getInt(10, 100), title = "Xsotan Elite Escort" % _t})
+    end
+
+    local numShips = random():getInt(3, 5 + math.floor(dangerLevel / 5))-- + 10
+
+    for i = 1, numShips do
+        local idx = random():getInt(1, #shipClasses)
+        volumes[i] = shipClasses[idx] -- Random pick (allows duplicates)
+    end
+
+    table.insert(volumes, {size = random():getInt(3, 6 * dangerLevel), title = "Xsotan Group Flagship" % _t, summoner = true, boss = true})
+
     -- Add special ships in later waves or high danger
     if waveNum >= math.ceil(totalWaves / 2) and dangerLevel > 6 then
-        table.insert(volumes, {size = 7, title = "Xsotan Summoner" % _t, summoner = true})
+        table.insert(volumes, {size = 12, title = "Xsotan Summoner Battleship" % _t, summoner = true})
     end
     if waveNum == totalWaves and dangerLevel >= 8 then
         table.insert(volumes, {size = 10, title = "Xsotan Carrier" % _t, carrier = true})
     end
-    -- Later it will be spawned closer to barrier and inside.
-    if waveNum == totalWaves then
-        table.insert(volumes, {size = 100, title = "Xsotan World Destroyer" % _t})
+    -- Invasion boss
+    if waveNum == totalWaves then -- and dangerLevel >= 8 then
+        table.insert(volumes, {size = random():getInt(100, 300), title = "Xsotan Worlds Destroyer" % _t, boss = true})
     end
     return volumes
 end
@@ -235,77 +308,64 @@ function Spawner.createEnemies(volumes, dangerLevel)
     -- Get sector coordinates for scaling
     local x, y = sector:getCoordinates()
     local dist = length(vec2(x, y))
-    
-    -- Balancing tunung
-    local centralFactor = math.max(0, 1.0 - dist / 500.0)    
-    local sectorVolumeScale = 1.0 + centralFactor * 9.0    
-    local dangerScale = 1.0 + (dangerLevel / 2.0)    
-    local totalVolumeScale = sectorVolumeScale * dangerScale
 
+    -- Balancing tunung
+    local centralFactor = math.max(0, 1.0 - dist / 500.0)
+    local sectorVolumeScale = 1.0 + centralFactor * 9.0
+    local dangerScale = 1.0 + (dangerLevel / 2.0)
+    local totalVolumeScale = sectorVolumeScale * dangerScale
 
     local dir = normalize(vec3(getFloat(-1, 1), getFloat(-1, 1), getFloat(-1, 1)))
     local up = vec3(0, 1, 0)
     local right = normalize(cross(dir, up))
     local pos = dir * random():getInt(2000, 3500)
 
-    --generator:startBatch()
+    -- generator:startBatch()
 
     for _, p in pairs(volumes) do
         local spawnPos = MatrixLookUpPosition(-dir, up, pos)
-        
+
         -- Refined size calculation using our scaling algorithm
         -- p.size is the base class size, multiplied by our calculated scales
-        --local size = p.size * totalVolumeScale * random():getFloat(0.9, dangerScale)
+        -- local size = p.size * totalVolumeScale * random():getFloat(0.9, dangerScale)
         local size = p.size
         size = math.max(1.0, size) -- Ensure ships aren't microscopic at the edge
 
-        if p.summoner then          
-            enemy = Xsotan.createSummoner(spawnPos, size)          
-        elseif p.quantum then           
-            enemy = Xsotan.createQuantum(spawnPos, size)        
-        elseif p.carrier then        
-            enemy = Xsotan.createCarrier(spawnPos, size)  
+        if p.summoner then
+            enemy = Xsotan.createSummoner(spawnPos, size)
+        elseif p.quantum then
+            enemy = Xsotan.createQuantum(spawnPos, size)
+        elseif p.carrier then
+            enemy = Xsotan.createCarrier(spawnPos, size)
         else
             enemy = Xsotan.createShip(spawnPos, size)
         end
 
         local distance = enemy:getBoundingSphere().radius + 20
-        pos = pos + right * distance        
+        pos = pos + right * distance
         pos = pos + right * distance + 20
 
         enemy.title = p.title
         enemy:setValue("is_xsotan_mission", true)
-        
-        -- Set aggressive towards player
-        -- Does not have effect
-        local players = {sector:getPlayers()}
-        for _, player in pairs(players) do
-            if player and player.index then
-                pcall(function()
-                    ShipAI(enemy.id):registerEnemyFaction(player.index)
-                end)
-            end
-        end     
-        ----------------
-        --ShipAI(enemy.id):setAggressive()
-
-
-
-        shields = getShipShields(x, y) * random():getFloat(0.8, 1.2) * p.size
-        enemy.shieldMaxDurability = shields
-        enemy:healShield(enemy.shieldMaxDurability)
 
         -- Equip ship
         local expectedOmicron = getShipOmicron(x, y) * p.size
-        equipShip(enemy, expectedOmicron, x, y, 5)  
+        local rarity = Rarity(random():getInt(2, 4)) -- For Exceptional (3); use RarityType.Legendary for 5
+            --Loot(ship):insert(InventoryTurret(SectorTurretGenerator():generate(x, y, 0, Rarity(RarityType.Exotic))))
+            --Loot(ship):insert(InventoryTurret(SectorTurretGenerator():generate(x, y, 0, Rarity(RarityType.Exotic))))
+        if p.boss then
+            expectedOmicron = expectedOmicron * 50
+            rarity = Rarity(RarityType.Legendary)
+        end
 
-        local shipOmicron = enemy.firePower  
-        sendMessage("Debug: Spawned Xsotan ship '%s', Omicron: %d, Size: %f", enemy.title, shipOmicron, p.size)
+        equipShip(enemy, expectedOmicron, x, y, rarity)
+        --ShipAI(enemy.id):setAggressive()
+
+        local shipOmicron = enemy.firePower
+        --sendMessage("Debug: Spawned Xsotan ship '%s', Omicron: %d, Size: %f", enemy.title, shipOmicron, p.size)
     end
 
-    --generator:endBatch()
+    -- generator:endBatch()
 end
-
-
 
 return Spawner

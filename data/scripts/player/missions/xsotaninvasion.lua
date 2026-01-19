@@ -11,10 +11,11 @@ include("randomext")
 include("faction")
 include("callable")
 
-local Xsotan = include("story/xsotan")
-local AsyncXsotanGenerator = include("asyncxsotangenerator")
-local SpawnUtility = include("spawnutility")
+--local Xsotan = include("story/xsotan")
+--local AsyncXsotanGenerator = include("asyncxsotangenerator")
+--local SpawnUtility = include("spawnutility")
 local Spawner = include("player/missions/xsotaninvation/spawner")
+local SectorSpecifics = include("sectorspecifics")
 
 -- Debug flag for chat messages
 local Debug = true
@@ -86,6 +87,18 @@ local function safeCall(func, ...)
     return ok, result
 end
 
+-- Count remaining xsotan ships in sector
+local function countXsotans()
+    local xsotanEntities = {Sector():getEntitiesByScriptValue("is_xsotan_mission")}
+    local remaining = 0
+    for _, e in pairs(xsotanEntities) do
+        if valid(e) then
+            remaining = remaining + 1
+        end
+    end
+    return remaining
+end
+
 -- Mission metadata
 mission.data.title = "Xsotan Invation" % _T
 mission.data.brief = "Defend the Sector" % _T
@@ -124,6 +137,7 @@ local function initMissionParams(dangerLevel)
     local params = {}
 
     -- Map danger level (0-10) to difficulty
+    -- When in barrier, than 10-20
     if dangerLevel <= 3 then
         params.difficulty = "Easy" % _T
     elseif dangerLevel <= 6 then
@@ -137,7 +151,7 @@ local function initMissionParams(dangerLevel)
     params.difficulty = "Testing" % _T
 
     -- Calculate reward based on danger level
-    params.baseReward = 50000 + (dangerLevel * 10000)
+    params.baseReward = 100000 + (dangerLevel * 35000)
     params.relationReward = 2000 + (dangerLevel * 500)
     params.relationPunishment = 1 + math.floor(dangerLevel / 2)
     params.dangerLevel = dangerLevel
@@ -148,35 +162,52 @@ end
 
 -- Select mission sector with ally support nearby
 -- Finds a sector with ally faction control and relevant stations within search radius
+-- TODO - recheck this method
+-- use MissionUT.getSectorWithStations(centerX, centerY, minDist, maxDist, isRegular, isOffgrid, isBlocked, isHome, isInsideBarrier, excludedSectors, stationType)
 local function selectMissionSector()
-    local searchRadius = 5 -- Configurable radius in sectors
+        local specs = SectorSpecifics()
+        local x, y = Sector():getCoordinates()
+        local coords = specs.getShuffledCoordinates(random(), x, y, 1, 10)
+        local serverSeed = Server().seed
+        local target = nil
+        local destinations = specs.getRegularStationSectors()
+        local giverInsideBarrier = Balancing_InsideRing(x, y)
 
-    local sx, sy = Sector():getCoordinates()
+        for _, coord in pairs(coords) do
+            local regular, offgrid, blocked, home = specs:determineContent(coord.x, coord.y, serverSeed)
+            if giverInsideBarrier == Balancing_InsideRing(coord.x, coord.y) then
+                if regular or home then
+                    specs:initialize(coord.x, coord.y, serverSeed)
 
-    -- choose a random adjacent offset (one jump away)
-    local offsets = {{1, 0}, {-1, 0}, {0, 1}, {0, -1}, {1, 1}, {1, -1}, {-1, 1}, {-1, -1}}
-    local off = offsets[random():getInt(1, #offsets)]
-    local tx, ty = sx + off[1], sy + off[2]
+                    if destinations[specs.generationTemplate.path] then
+                        target = {x=coord.x, y=coord.y}
+                        break
+                    end
+                end
+            end
+        end
 
-    return tx, ty
+        if not target then
+            print ("no target location found!")
+            terminate()
+            return
+        end
+
+    return target
 end
 
 -- Phase 1: mission lifecycle
 mission.phases[1] = {}
+mission.phases[1].timers = {}
+mission.phases[1].triggers = {}
 
 -- Called when mission is accepted on server
 mission.phases[1].onBeginServer = function()
-    -- Select mission sector using improved logic
-    local tx, ty = selectMissionSector()
-
     -- Set mission location (this is the required field for the mission system)
-    mission.data.location = {
-        x = tx,
-        y = ty
-    }
+    mission.data.location = selectMissionSector()
 
     -- Get danger level from bulletin arguments
-    local dangerLevel = 5
+    local dangerLevel = 10
     if mission.data.arguments and mission.data.arguments[1] then
         dangerLevel = mission.data.arguments[1].dangerLevel or 5
     end
@@ -191,15 +222,17 @@ mission.phases[1].onBeginServer = function()
     mission.data.custom.totalWaves = params.totalWaves
     mission.data.custom.waveActive = false
     mission.data.custom.spawnScheduled = false
-    mission.data.custom.spawnDelay = 0
+    mission.data.custom.spawnDelay = 40
 
     --Ally spawner tracking
-    mission.data.custom.allySpawned = false
+    mission.data.custom.allySpawned = false    
 
     -- Initialize kill tracking
     mission.data.custom.killedXsotan = 0
     mission.data.custom.bonus = 0
     mission.data.custom.playerKilledCount = 0
+
+    mission.data.custom.waveActive = false
 
     -- Set mission reward and punishment in mission.data (required for structuredmission)
     mission.data.reward = {
@@ -241,11 +274,78 @@ mission.phases[1].onTargetLocationEntered = function()
     sendMessage("Xsotan invasion starts! Prepare for incoming forces...")
 
     -- Schedule first wave spawn
+    mission.data.custom.waveActive = false
     mission.data.custom.spawnScheduled = true
     mission.data.custom.spawnDelay = 5.0
   
     sync()
 end
+
+
+--Spawning ally
+
+mission.phases[1].timers[1] = {
+    time = 30, 
+    callback = function()
+        sendMessage("Phase 1: Spawning ally support ships!")     
+        if not mission.data.custom.allySpawned then                   
+            mission.data.custom.allySpawned = true 
+            Spawner.spawnAlly(mission.data.custom.params.dangerLevel)                         
+        end
+        nextPhase()
+    end,
+    repeating = true
+}
+
+mission.phases[2] = {}
+mission.phases[2].timers = {}
+mission.phases[2].timers[1] = {
+    time = 30,
+    callback = function()
+        if countXsotans() <= 1 then
+            mission.data.custom.currentWave = mission.data.custom.currentWave + 1
+            sendMessage("Phase 2: Spawning Enemies. Wave %s/%s", mission.data.custom.currentWave, mission.data.custom.totalWaves)
+            Spawner.spawnEnemyWave(mission.data.custom.params.dangerLevel, mission.data.custom.currentWave, mission.data.custom.totalWaves)
+        end
+        if mission.data.custom.currentWave >= mission.data.custom.totalWaves then
+            nextPhase()
+        end
+    end,
+    repeating = true
+}
+
+mission.phases[3] = {}
+mission.phases[3].timers = {}
+mission.phases[3].timers[1] = {
+    time = 10,
+    callback = function()
+        sendMessage("Phase 3: Spawning boss wave")
+        Spawner.spawnEnemyWave(mission.data.custom.params.dangerLevel, mission.data.custom.currentWave, mission.data.custom.totalWaves)
+        nextPhase()
+    end,
+    repeating = true
+}
+
+mission.phases[4] = {}
+mission.phases[4].timers = {}
+mission.phases[4].timers[1] = {
+    time = 10,
+    callback = function()
+        if countXsotans() <= 0 then
+            sendMessage("All waves defeated! Rewarding")
+            mission.data.reward.credits = mission.data.custom.params.baseReward + mission.data.custom.bonus
+            reward()
+        end
+    end,
+    repeating = true
+}
+
+-- Track phase 1 with a timer for spawning waves
+--[[ mission.phases[1].updateServer = function(timeStep)
+    safeCall(function()
+        checkMissionStatus(timeStep)
+    end)
+end ]]
 
 -- Check mission status and handle wave spawning and completion
 function checkMissionStatus(timeStep)
@@ -265,22 +365,23 @@ function checkMissionStatus(timeStep)
         return
     end
 
-    if not mission.data.custom.allySpawned then
-        mission.data.custom.allySpawned = true 
-        dbg("Spawning ally ships in sector")        
-        Spawner.spawnAlly(dangerLevel)
-         
-    end
+
         
     if mission.data.custom.waveActive then
         local remaining = countXsotans()
         if remaining <= 0 then
             checkWaveComplete()
         end
+        
+        if random():getInt(1,500) == 1 then
+            sendMessage("Xsotan extra wave incoming!")
+            Spawner.spawnEnemyWave(mission.data.custom.params.dangerLevel, mission.data.custom.currentWave, mission.data.custom.totalWaves)
+        end
+
     else
         if not mission.data.custom.spawnScheduled then
             mission.data.custom.spawnScheduled = true
-            mission.data.custom.spawnDelay = 5.0            
+            mission.data.custom.spawnDelay = 30
             dbg("Player entered target sector: %s:%s - scheduling wave %d in %.1f seconds", mission.data.location.x,
                 mission.data.location.y, (mission.data.custom.currentWave or 0) + 1, mission.data.custom.spawnDelay)
             sync()
@@ -300,12 +401,7 @@ function checkMissionStatus(timeStep)
     end
 end
 
--- Track phase 1 with a timer for spawning waves
-mission.phases[1].updateServer = function(timeStep)
-    safeCall(function()
-        checkMissionStatus(timeStep)
-    end)
-end
+
 
 -- Reward and finish mission
 -- Called when all Xsotan enemies are destroyed
@@ -338,8 +434,7 @@ function rewardAndFinish()
         sendMessage("=== MISSION COMPLETE ===")
         sendMessage("Xsotan killed: %d", killedCount)
         sendMessage("Base reward: %d credits", baseReward)
-        sendMessage("Bonus reward: %d credits (%.0f credits per kill)", bonus,
-            killedCount > 0 and (bonus / killedCount) or 0)
+        sendMessage("Bonus reward: %d credits (%.0f credits per kill)", bonus, killedCount > 0 and (bonus / killedCount) or 0)
         sendMessage("Total reward: %d credits", totalReward)
         sendMessage("Relation reward: %d with proposer faction", relationReward)
         sendMessage("========================")
@@ -347,15 +442,13 @@ function rewardAndFinish()
         -- Award credits to player
         pcall(function()
             player:receive("Xsotan Mission Reward", baseReward)
-            sendMessage("Awarded base reward: %d credits", baseReward)
+            --sendMessage("Awarded base reward: %d credits", baseReward)
         end)
 
         -- Award bonus credits if any
-        if bonus > 0 then
-            pcall(function()
-                player:receive("Xsotan Mission Bonus", bonus)
-                sendMessage("Awarded bonus reward: %d credits", bonus)
-            end)
+        if bonus > 0 then           
+            player:receive("Xsotan Mission Bonus", bonus)
+            --sendMessage("Awarded bonus reward: %d credits", bonus)       
         end
 
         -- Award relations with proposer faction
@@ -378,7 +471,7 @@ function rewardAndFinish()
             end)
             mission.data.callbackRegistered = false
         end
-
+        reward()
         accomplish()
     end)
 end
@@ -467,17 +560,7 @@ function Mission_onEntityDestroyed(index)
     end)
 end
 
--- Count remaining xsotan ships in sector
-function countXsotans()
-    local xsotanEntities = {Sector():getEntitiesByScriptValue("is_xsotan_mission")}
-    local remaining = 0
-    for _, e in pairs(xsotanEntities) do
-        if valid(e) then
-            remaining = remaining + 1
-        end
-    end
-    return remaining
-end
+
 
 -- Check if wave is complete and schedule next wave or finish
 function checkWaveComplete()
@@ -520,13 +603,13 @@ mission.makeBulletin = function(station)
 
     local ok, result = safeCall(function()
         -- Determine danger level
-        local dangerLevel = random():getInt(0, 10)
+        local dangerLevel = 10 --random():getInt(0, 10) -- when inside barrier, it will be 10 - 20
 
         -- Initialize parameters
         local params = initMissionParams(dangerLevel)
 
         local bulletin = {
-            brief = "Xsotan Invation v.5.6 Still fixing ships equip" % _T, -- Do not touch it. I will update this name only manually
+            brief = "Xsotan Invation v.7 Refactored and using phases" % _T,
             title = "Defend the Sector" % _T,
             difficulty = params.difficulty,
             reward = createMonetaryString(params.baseReward),
