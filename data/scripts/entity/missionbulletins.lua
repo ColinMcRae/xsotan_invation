@@ -4,7 +4,7 @@ function MissionBulletins.getPossibleMissions()
 	local stationTitle = station.title
 
 	local scripts = XsotanInvasion_getPossibleMissions()
-	local _prob = 10000
+	local _prob = 1
 
 	local _Tokens = {    
         "Research Station",
@@ -13,12 +13,9 @@ function MissionBulletins.getPossibleMissions()
         "Repair Dock",
         "Smuggler",
         "Equipment Dock",
-        "Casino",
-        "Biotope",
         "Fighter Factory",
         "Resource Depot",
         "Turret Factory",
-        "Mine",
         "Scrapyard"
     }
     local _Add = false
@@ -29,11 +26,10 @@ function MissionBulletins.getPossibleMissions()
         end
     end
 
-	_Add = true -- TEST 
+	--_Add = true -- TEST 
 
 
-	if _Add then
-        --table.insert(scripts, {path = "data/scripts/player/missions/xsotaninvasion.lua", prob = 10})
+	if _Add then        
         table.insert(scripts, {path = "data/scripts/player/missions/xsotaninvasion.lua", prob = _prob})
     end
 
